@@ -1,8 +1,11 @@
-"""Spawn our parametric obstacles inside a gym-pybullet-drones environment.
+"""Spawn a World inside a gym-pybullet-drones environment.
 
 Run from the repo root:
-    python world_generation/obstacle_spawning.py
+    python world_generation/obstacle_spawning.py              # demo world
+    python world_generation/obstacle_spawning.py --json f.json
+    python world_generation/obstacle_spawning.py --seed 0     # random world
 """
+import argparse
 import os
 import sys
 import time
@@ -15,9 +18,13 @@ from gym_pybullet_drones.utils.utils import sync
 
 # Allow "from obstacles import ..." when running this file as a script
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
-from obstacles import Hoop, Wall  # noqa: E402
+from generators import generate_world  # noqa: E402
+from world import World, demo_world  # noqa: E402
 
 OBSTACLE_COLOR = [0.6, 0.6, 0.6, 1.0]  # grey
+GATE_COLOR = [1.0, 0.5, 0.0, 1.0]      # orange
+VIA_COLOR = [0.0, 0.7, 0.0]            # green debug lines between via points
+NORMAL_COLOR = [1.0, 0.0, 0.0]         # red debug lines along gate normals
 
 DEMO_DURATION_SEC = 30.0
 
@@ -47,33 +54,62 @@ def spawn_obstacle(client, obstacle, color=OBSTACLE_COLOR):
 
 
 class ObstacleAviary(CtrlAviary):
-    """CtrlAviary whose obstacles are our own instead of the default URDFs.
+    """CtrlAviary whose obstacles come from a World instead of the default URDFs.
 
     _addObstacles() is called by the parent at every reset() when the env is
     created with obstacles=True.
     """
 
-    def _addObstacles(self):
-        # Test wall: 4 m long along y, 0.2 m thick, 3 m tall, 2 m in front of the drone
-        wall = Wall(x=2.0, y=0.0, length=4.0, thickness=0.2, height=3.0, yaw=np.pi / 2)
-        spawn_obstacle(self.CLIENT, wall)
+    def __init__(self, world, **kwargs):
+        # Must be set before super().__init__(), which already calls _addObstacles()
+        self.world = world
+        super().__init__(obstacles=True, **kwargs)
 
-        # Test hoop: opening of radius 0.5 m centered at 1 m height, 2 m behind
-        # the drone, crossed along the world x axis
-        hoop = Hoop(x=-2.0, y=0.0, z=1.0, inner_radius=0.5, thickness=0.1, depth=0.1)
-        spawn_obstacle(self.CLIENT, hoop)
+    def _addObstacles(self):
+        for obstacle in self.world.obstacles:
+            spawn_obstacle(self.CLIENT, obstacle, OBSTACLE_COLOR)
+        for hoop in self.world.gates:
+            spawn_obstacle(self.CLIENT, hoop, GATE_COLOR)
+
+        if self.GUI:
+            # Straight lines between consecutive via points
+            via = self.world.via_points()
+            for a, b in zip(via[:-1], via[1:]):
+                p.addUserDebugLine(a, b, VIA_COLOR, lineWidth=2, physicsClientId=self.CLIENT)
+            # Gate crossing directions
+            for hoop in self.world.gates:
+                c = hoop.center()
+                p.addUserDebugLine(c, c + 0.6 * hoop.normal(), NORMAL_COLOR, lineWidth=4,
+                                   physicsClientId=self.CLIENT)
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--json", help="world JSON file")
+    parser.add_argument("--seed", type=int, help="generate a random world with this seed")
+    args = parser.parse_args()
+    if args.json:
+        world = World.load_json(args.json)
+    elif args.seed is not None:
+        world = generate_world(args.seed)
+    else:
+        world = demo_world()
+
+    # One drone on the ground below the start point, just as a size reference
     env = ObstacleAviary(
+        world,
         drone_model=DroneModel.CF2X,
         num_drones=1,
-        initial_xyzs=np.array([[0.0, 0.0, 0.02]]),
+        initial_xyzs=np.array([[world.start[0], world.start[1], 0.02]]),
         physics=Physics.PYB,
         gui=True,
-        obstacles=True,
     )
     env.reset()
+
+    # Camera looking at the arena centre from the side, slightly above
+    centre = world.bounds.mean(axis=0)
+    p.resetDebugVisualizerCamera(cameraDistance=12.0, cameraYaw=-30.0, cameraPitch=-35.0,
+                                 cameraTargetPosition=centre, physicsClientId=env.CLIENT)
 
     # The drone just sits on the ground (zero motor speeds)
     action = np.zeros((1, 4))
