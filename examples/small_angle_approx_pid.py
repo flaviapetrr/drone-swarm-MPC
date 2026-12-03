@@ -10,7 +10,7 @@ from gym_pybullet_drones.control.DSLPIDControl import DSLPIDControl
 from gym_pybullet_drones.utils.utils import sync
 from gym_pybullet_drones.utils.Logger import Logger
 from src.drone_model import OurModel
-from src.mpc_controller import MPCController
+from src.mpc_controller import CascadeController
 import examples.rules.rules_hover as rules_hover
 
 DRONE = DroneModel.CF2X
@@ -45,8 +45,7 @@ env = OurModel(
     user_debug_gui=False,
 )
 
-pid = DSLPIDControl(drone_model=DRONE)
-mpc = MPCController(DRONE, horizon=HORIZON, dt=MPC_DT)
+mpc = CascadeController(DRONE, horizon=HORIZON, dt=MPC_DT)
 
 rules_hover.apply(
     mpc,
@@ -73,31 +72,18 @@ try:
     action = np.zeros((NUM_DRONES, 4))
     start = time.time()
 
-    mpc_steps = max(1, round(mpc.dt / env.CTRL_TIMESTEP))
-
     for i in range(DURATION_SEC * env.CTRL_FREQ):
         t = i / env.CTRL_FREQ
-        substep = i % mpc_steps
-
-        if substep == 0:
-            t0 = time.time()
-            x_pred = mpc.computeControlFromState(env.CTRL_TIMESTEP, obs[0])
-            solve_times.append(time.time() - t0)
-
-        alpha = (substep + 1) / mpc_steps
-        target_pos = (1.0 - alpha) * x_pred[0:3, 0] + alpha * x_pred[0:3, 1]
-        target_vel = (1.0 - alpha) * x_pred[3:6, 0] + alpha * x_pred[3:6, 1]
-
-        action[0, :], _, _ = pid.computeControlFromState(
-            control_timestep=env.CTRL_TIMESTEP,
-            state=obs[0],
-            target_pos=target_pos,
-            target_vel=target_vel,
+        # NOTE:
+        # This is the PID error, not the error to the TARGET
+        (action[0, :], pid_pos_err, _), solve_time = mpc.computeControlFromState(
+            env.CTRL_TIMESTEP, obs[0], i
         )
 
         obs, reward, terminated, truncated, info = env.step(action)
 
         errors.append(np.linalg.norm(obs[0][0:3] - TARGET_POS))
+        solve_times.append(solve_time)
         logger.log(drone=0, timestamp=t, state=obs[0])
 
         env.render()
@@ -109,6 +95,8 @@ finally:
     env.close()
     if errors:
         print(f"final error: {errors[-1]:.3f} m, max error: {np.max(errors):.3f} m")
-        print(f"mean solve time: {1000 * np.mean(solve_times):.1f} ms, max: {1000 * np.max(solve_times):.1f} ms")
+        print(
+            f"mean solve time: {1000 * np.mean(solve_times):.1f} ms, max: {1000 * np.max(solve_times):.1f} ms"
+        )
     logger.save()
     logger.save_as_csv("mpc_pid")

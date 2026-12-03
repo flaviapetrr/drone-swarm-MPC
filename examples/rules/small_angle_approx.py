@@ -12,9 +12,10 @@ import cvxpy as cp
 # This means YOU DO NOT NEED TO IMPLEMENT THEM, if you need to change something lmk
 
 if TYPE_CHECKING:
-    from src.mpc_controller import MPCController
+    from src.mpc_controller import CascadeController
 
 # XI_MAX = 0.15  # rad, roughly 17 degrees of tilt on the perturbation state
+
 
 # Simple bounding box for our drone
 # EVERY FUNCTION MUST HAVE ctrl and step as arguments
@@ -23,6 +24,7 @@ def position_bounds(ctrl: "MPCController", step: int):
         ctrl.pos(step) <= np.array([20.0, 10.0, 20.0]),
         ctrl.pos(step) >= np.array([-20.0, -10.0, -20.0]),
     ]
+
 
 # def tilt_bounds(ctrl: "MPCController", step: int):
 #     xi = ctrl.quat(step)[0:2]  # [xi1, xi2] = [q_x, q_y]
@@ -41,14 +43,17 @@ def position_bounds(ctrl: "MPCController", step: int):
 def input_cost(ctrl: "MPCController", step: int, weight: float = 1):
     return weight * cp.sum_squares(ctrl.u[:, step])
 
+
 # A distance
 def distance_cost(
     ctrl: "MPCController", step: int, target_pos: np.ndarray, weight: float = 1.0
 ):
     return weight * cp.sum_squares(ctrl.pos(step) - target_pos)
 
+
 def velocity_cost(ctrl: "MPCController", step: int, weight: float):
     return weight * cp.sum_squares(ctrl.vel(step))
+
 
 def apply(ctrl: "MPCController", target_pos: np.ndarray, horizon: int) -> None:
     # LAMBDA_1 = 100.0  # penalty on roll perturbation slack
@@ -63,7 +68,6 @@ def apply(ctrl: "MPCController", target_pos: np.ndarray, horizon: int) -> None:
 
     # Soft tilt limits at steps 1..horizon (the report indexes k from 1 to N)
     # ctrl.add_constraint(tilt_bounds, steps=range(1, horizon + 1))
-
 
     # Slack penalty in the cost
     # ctrl.add_cost(
