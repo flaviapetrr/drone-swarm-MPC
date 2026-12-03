@@ -169,6 +169,8 @@ class MPCController(BaseControl):
 
         self._constraint_rules: list[tuple[ConstraintRule, list[int]]] = []
         self._cost_rules: list[tuple[CostRule, list[int]]] = []
+        # New: soft constraints and their slack variables.
+        self._slacks: dict[str, cp.Variable] = {}
 
         self.reset()
 
@@ -218,8 +220,16 @@ class MPCController(BaseControl):
         self._apply_rules()
 
         problem = cp.Problem(cp.Minimize(self.cost), self.constraints)
-        problem.solve(solver=cp.OSQP)
-
+        problem.solve(
+            solver=cp.OSQP,
+            max_iter=20000,
+            eps_abs=1e-4,
+            eps_rel=1e-4,
+            polish=True,
+            warm_start=True,
+        )
+        print("OSQP iters:", problem.solver_stats.num_iters, "status:", problem.status)
+        
         if problem.status not in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE):
             raise RuntimeError(f"MPC solve failed: {problem.status}")
         if self.u[:, 0].value is None:
@@ -314,6 +324,16 @@ class MPCController(BaseControl):
         self._check_steps(steps, max_k=self.horizon)
         self._cost_rules.append((rule, steps))
 
+    def add_slack(self, name: str, size: int) -> None:
+        """Create a nonnegative slack block with one column per step (0..horizon)."""
+        if name in self._slacks:
+            raise ValueError(f"slack '{name}' already exists")
+        self._slacks[name] = cp.Variable((size, self.horizon + 1), nonneg=True)
+
+    def slack(self, name: str, k: int) -> cp.Expression:
+        """Return the slack vector for step k."""
+        return self._slacks[name][:, k]
+
     # Helper functions
     def _check_steps(self, steps: list[int], max_k: int) -> None:
         for k in steps:
@@ -331,6 +351,7 @@ class MPCController(BaseControl):
                             f"constraint at step {k} has no decision variables"
                         )
                     self.constraints.append(c)
+
         for rule, steps in self._cost_rules:
             for k in steps:
                 self.cost = self.cost + rule(self, k)
