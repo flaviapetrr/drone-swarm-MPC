@@ -90,7 +90,7 @@ controller = MPCController(
 
 # IMPORTANT - the apply function basically says when to apply the constraints and costs in the horizon (0...k)
 # We can change the arguments of the function to add some extra stuff that is needed
-small_angle_approx.apply(controller, target_pos=TARGET_POS, horizon=HORIZON)
+small_angle_approx_soft.apply(controller, target_pos=TARGET_POS, horizon=HORIZON)
 
 
 # A logger thing, just saves the data for us to analyse after

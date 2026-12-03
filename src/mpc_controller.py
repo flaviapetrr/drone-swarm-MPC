@@ -222,7 +222,7 @@ class MPCController(BaseControl):
         problem = cp.Problem(cp.Minimize(self.cost), self.constraints)
         problem.solve(
             solver=cp.OSQP,
-            max_iter=20000,
+            max_iter=50000,
             eps_abs=1e-4,
             eps_rel=1e-4,
             polish=True,

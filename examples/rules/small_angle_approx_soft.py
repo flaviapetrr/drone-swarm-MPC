@@ -49,8 +49,8 @@ def distance_cost(
 
 
 def apply(ctrl: "MPCController", target_pos: np.ndarray, horizon: int) -> None:
-    LAMBDA_1 = 100.0  # penalty on roll perturbation slack
-    LAMBDA_2 = 100.0  # penalty on pitch perturbation slack
+    LAMBDA_1 = 500.0  # penalty on roll perturbation slack
+    LAMBDA_2 = 500.0  # penalty on pitch perturbation slack
     tilt_weights = np.array([LAMBDA_1, LAMBDA_2])
 
     # Slack block must exist before any rule uses it
