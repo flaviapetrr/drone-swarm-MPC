@@ -8,9 +8,8 @@ from gym_pybullet_drones.control.DSLPIDControl import DSLPIDControl
 from gym_pybullet_drones.utils.utils import sync
 from gym_pybullet_drones.utils.Logger import Logger
 
-
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from src.drone_model import OurModel
+from src.DRONE.drone_model import OurModel
 
 DRONE = DroneModel.CF2X
 NUM_DRONES = 1

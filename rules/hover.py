@@ -4,7 +4,7 @@ import numpy as np
 import cvxpy as cp
 
 if TYPE_CHECKING:
-    from src.mpc_controller import MPCController
+    from src.MPC.mpc_controller_soft import MPCController
 
 
 def position_bounds(

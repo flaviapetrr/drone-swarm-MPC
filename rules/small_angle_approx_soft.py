@@ -12,19 +12,21 @@ import cvxpy as cp
 # This means YOU DO NOT NEED TO IMPLEMENT THEM, if you need to change something lmk
 
 if TYPE_CHECKING:
-    from src.mpc_controller import MPCController
+    from src.MPC.cascade_controller import CascadeController
 
 XI_MAX = 0.15  # rad, roughly 17 degrees of tilt on the perturbation state
 
+
 # Simple bounding box for our drone
 # EVERY FUNCTION MUST HAVE ctrl and step as arguments
-def position_bounds(ctrl: "MPCController", step: int):
+def position_bounds(ctrl: "CascadeController", step: int):
     return [
         ctrl.pos(step) <= np.array([20.0, 10.0, 20.0]),
         ctrl.pos(step) >= np.array([-20.0, -10.0, -20.0]),
     ]
 
-def tilt_bounds(ctrl: "MPCController", step: int):
+
+def tilt_bounds(ctrl: "CascadeController", step: int):
     xi = ctrl.quat(step)[0:2]  # [xi1, xi2] = [q_x, q_y]
     eps = ctrl.slack("tilt", step)
     return [
@@ -33,24 +35,27 @@ def tilt_bounds(ctrl: "MPCController", step: int):
     ]
 
 
-def tilt_penalty(ctrl: "MPCController", step: int, weights: np.ndarray):
+def tilt_penalty(ctrl: "CascadeController", step: int, weights: np.ndarray):
     eps = ctrl.slack("tilt", step)
     return cp.sum_squares(cp.multiply(weights, eps))
 
 
-def input_cost(ctrl: "MPCController", step: int, weight: float = 0.2):
+def input_cost(ctrl: "CascadeController", step: int, weight: float = 0.2):
     return weight * cp.sum_squares(ctrl.u[:, step])
+
 
 # A distance
 def distance_cost(
-    ctrl: "MPCController", step: int, target_pos: np.ndarray, weight: float = 1.0
+    ctrl: "CascadeController", step: int, target_pos: np.ndarray, weight: float = 1.0
 ):
     return weight * cp.sum_squares(ctrl.pos(step) - target_pos)
 
-def velocity_cost(ctrl: "MPCController", step: int, weight: float=1.0):
+
+def velocity_cost(ctrl: "CascadeController", step: int, weight: float = 1.0):
     return weight * cp.sum_squares(ctrl.vel(step))
 
-def apply(ctrl: "MPCController", target_pos: np.ndarray, horizon: int) -> None:
+
+def apply(ctrl: "CascadeController", target_pos: np.ndarray, horizon: int) -> None:
     LAMBDA_1 = 500.0  # penalty on roll perturbation slack
     LAMBDA_2 = 500.0  # penalty on pitch perturbation slack
     tilt_weights = np.array([LAMBDA_1, LAMBDA_2])
@@ -65,7 +70,6 @@ def apply(ctrl: "MPCController", target_pos: np.ndarray, horizon: int) -> None:
     ctrl.add_constraint(tilt_bounds, steps=range(1, horizon + 1))
 
     ctrl.add_cost(velocity_cost, steps=range(0, horizon + 1))
-
 
     # Slack penalty in the cost
     ctrl.add_cost(

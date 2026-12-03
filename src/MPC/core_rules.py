@@ -4,7 +4,7 @@ import numpy as np
 import cvxpy as cp
 
 if TYPE_CHECKING:
-    from src.mpc_controller import CascadeController
+    from src.MPC.cascade_controller import CascadeController
 
 
 """

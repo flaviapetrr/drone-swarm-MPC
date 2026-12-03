@@ -8,7 +8,7 @@ from gym_pybullet_drones.control.DSLPIDControl import DSLPIDControl
 import cvxpy as cp
 import numpy as np
 
-from src.core_rules import apply_core_rules
+from src.MPC.core_rules import apply_core_rules
 
 ConstraintRule = Callable[
     ["CascadeController", int], cp.Constraint | Sequence[cp.Constraint]
@@ -76,6 +76,7 @@ class CascadeController(BaseControl):
         # Constraints and Costs
         self._constraint_rules: list[tuple[ConstraintRule, list[int]]] = []
         self._cost_rules: list[tuple[CostRule, list[int]]] = []
+        self._slacks: dict[str, cp.Variable] = {}
 
         self.reset()
 
@@ -192,6 +193,16 @@ class CascadeController(BaseControl):
         self._check_steps(steps, max_k=self.horizon)
         self._cost_rules.append((rule, steps))
         self._problem = None
+
+    def add_slack(self, name: str, size: int) -> None:
+        """Create a nonnegative slack block with one column per step (0..horizon)."""
+        if name in self._slacks:
+            raise ValueError(f"slack '{name}' already exists")
+        self._slacks[name] = cp.Variable((size, self.horizon + 1), nonneg=True)
+
+    def slack(self, name: str, k: int) -> cp.Expression:
+        """Return the slack vector for step k."""
+        return self._slacks[name][:, k]
 
     def _check_steps(self, steps: list[int], max_k: int) -> None:
         for k in steps:

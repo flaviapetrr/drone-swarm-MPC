@@ -12,7 +12,7 @@ import cvxpy as cp
 # This means YOU DO NOT NEED TO IMPLEMENT THEM, if you need to change something lmk
 
 if TYPE_CHECKING:
-    from src.mpc_controller import MPCController
+    from src.MPC.mpc_controller_soft import MPCController
 
 
 # Simple bounding box for our drone

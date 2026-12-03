@@ -9,9 +9,9 @@ from gym_pybullet_drones.utils.enums import DroneModel, Physics
 from gym_pybullet_drones.control.DSLPIDControl import DSLPIDControl
 from gym_pybullet_drones.utils.utils import sync
 from gym_pybullet_drones.utils.Logger import Logger
-from src.drone_model import OurModel
-from src.mpc_controller import CascadeController
-import examples.rules.rules_hover as rules_hover
+from src.DRONE.drone_model import OurModel
+from src.MPC.cascade_controller import CascadeController
+import rules.hover as rules_hover
 
 DRONE = DroneModel.CF2X
 NUM_DRONES = 1

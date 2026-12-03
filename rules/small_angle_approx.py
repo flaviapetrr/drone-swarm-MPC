@@ -12,7 +12,7 @@ import cvxpy as cp
 # This means YOU DO NOT NEED TO IMPLEMENT THEM, if you need to change something lmk
 
 if TYPE_CHECKING:
-    from src.mpc_controller import CascadeController
+    from src.MPC.cascade_controller import CascadeController
 
 # XI_MAX = 0.15  # rad, roughly 17 degrees of tilt on the perturbation state
 

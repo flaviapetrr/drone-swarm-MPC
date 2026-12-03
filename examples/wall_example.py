@@ -16,13 +16,13 @@ from gym_pybullet_drones.utils.Logger import Logger
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 # We import our drone model and the MPC controller from src/
-from src.drone_model import OurModel
-from src.mpc_controller import MPCController
+from src.DRONE.drone_model import OurModel
+from src.MPC.mpc_controller_soft import MPCController
 import pybullet as p
 
 # Here we import the rule set we create, its important to keep it in a seperate file because it
 # allows us to interchange the different rule sets without copying entire example.py
-import examples.rules.wall as wall
+import rules.wall as wall
 
 
 # IGNORE - Draws points for the future predicitions from MPC
