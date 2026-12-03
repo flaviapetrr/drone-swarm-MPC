@@ -6,14 +6,14 @@ import numpy as np
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from gym_pybullet_drones.utils.enums import DroneModel
 from src.mpc_controller import MPCController, DoubleIntegratorDynamics
-import examples.rules.hover as hover
+import examples.rules.rules_hover as rules_hover
 
 HORIZON = 20
 DT = 0.1
 TARGET_POS = np.array([1.0, 0.0, 1.0])
 
 controller = MPCController(DroneModel.CF2X, horizon=HORIZON, dt=DT)
-hover.apply(controller, target_pos=TARGET_POS, horizon=HORIZON)
+rules_hover.apply(controller, target_pos=TARGET_POS, horizon=HORIZON)
 model = DoubleIntegratorDynamics(dt=DT)
 
 x = np.zeros(6)

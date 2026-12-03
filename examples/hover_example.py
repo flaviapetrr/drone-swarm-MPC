@@ -16,7 +16,7 @@ from src.mpc_controller import MPCController
 import pybullet as p
 
 # importing the rules
-import examples.rules.hover as hover
+import examples.rules.rules_hover as rules_hover
 
 
 def draw_prediction_points(client_id, positions, debug_item_ids):
@@ -74,7 +74,7 @@ controller = MPCController(
 )
 
 # Register the scenario once.
-hover.apply(controller, target_pos=TARGET_POS, horizon=HORIZON)
+rules_hover.apply(controller, target_pos=TARGET_POS, horizon=HORIZON)
 
 
 logger = Logger(

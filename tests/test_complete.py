@@ -11,16 +11,21 @@ from gym_pybullet_drones.utils.utils import sync
 from gym_pybullet_drones.utils.Logger import Logger
 from src.drone_model import OurModel
 from src.mpc_controller import MPCController
-import examples.rules.hover as hover
+import examples.rules.rules_hover as rules_hover
 
 DRONE = DroneModel.CF2X
 NUM_DRONES = 1
 SIMULATION_FREQ_HZ = 240
 CONTROL_FREQ_HZ = 48
 DURATION_SEC = 10
-TARGET_POS = np.array([0.0, 0.0, 2.0])
+TARGET_POS = np.array([1.0, 0.0, 2.0])
 HORIZON = 20
 MPC_DT = 0.1
+POS_MIN = np.array([-20.0, -10.0, -20.0])
+POS_MAX = np.array([20.0, 10.0, 20.0])
+POS_WEIGHT = 1.0
+VEL_WEIGHT = 1.0
+INPUT_WEIGHT = 0.2
 
 initial_xyzs = np.array([[0.0, 0.0, 0.1]])
 initial_rpys = np.zeros((NUM_DRONES, 3))
@@ -42,7 +47,17 @@ env = OurModel(
 
 pid = DSLPIDControl(drone_model=DRONE)
 mpc = MPCController(DRONE, horizon=HORIZON, dt=MPC_DT)
-hover.apply(mpc, target_pos=TARGET_POS, horizon=HORIZON)
+
+rules_hover.apply(
+    mpc,
+    target_pos=TARGET_POS,
+    horizon=HORIZON,
+    pos_min=POS_MIN,
+    pos_max=POS_MAX,
+    pos_weight=POS_WEIGHT,
+    vel_weight=VEL_WEIGHT,
+    input_weight=INPUT_WEIGHT,
+)
 
 logger = Logger(
     logging_freq_hz=env.CTRL_FREQ,
@@ -58,16 +73,20 @@ try:
     action = np.zeros((NUM_DRONES, 4))
     start = time.time()
 
+    mpc_steps = max(1, round(mpc.dt / env.CTRL_TIMESTEP))
+
     for i in range(DURATION_SEC * env.CTRL_FREQ):
         t = i / env.CTRL_FREQ
+        substep = i % mpc_steps
 
-        if i % 5 == 0:
+        if substep == 0:
             t0 = time.time()
             x_pred = mpc.computeControlFromState(env.CTRL_TIMESTEP, obs[0])
             solve_times.append(time.time() - t0)
-        
-        target_pos = x_pred[0:3, 1]
-        target_vel = x_pred[3:6, 1]
+
+        alpha = (substep + 1) / mpc_steps
+        target_pos = (1.0 - alpha) * x_pred[0:3, 0] + alpha * x_pred[0:3, 1]
+        target_vel = (1.0 - alpha) * x_pred[3:6, 0] + alpha * x_pred[3:6, 1]
 
         action[0, :], _, _ = pid.computeControlFromState(
             control_timestep=env.CTRL_TIMESTEP,

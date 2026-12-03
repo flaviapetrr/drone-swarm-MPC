@@ -9,6 +9,7 @@ import numpy as np
 ConstraintRule = Callable[
     ["MPCController", int], cp.Constraint | Sequence[cp.Constraint]
 ]
+
 CostRule = Callable[["MPCController", int], cp.Expression]
 
 class DoubleIntegratorDynamics:
@@ -62,6 +63,8 @@ class MPCController(BaseControl):
         self._x = cp.Variable((6, self.horizon + 1))
         # [acceleration]
         self._u = cp.Variable((3, self.horizon))
+        self._x0 = cp.Parameter(6)
+        self._problem: cp.Problem | None = None
 
         self._constraint_rules: list[tuple[ConstraintRule, list[int]]] = []
         self._cost_rules: list[tuple[CostRule, list[int]]] = []
@@ -83,17 +86,24 @@ class MPCController(BaseControl):
         return self.computeControl(control_timestep, *self._unpack_state(state))
 
     def computeControl(self, control_timestep, cur_pos, cur_vel):
-        self.cost: cp.Expression = cp.Constant(0.0)
-        self.constraints: list[cp.Constraint] = []
+        if self._problem is None:
+            self.cost: cp.Expression = cp.Constant(0.0)
+            self.constraints: list[cp.Constraint] = []
+            self._add_core_constraints()
+            self._apply_rules()
+            self._problem = cp.Problem(cp.Minimize(self.cost), self.constraints)
 
-        self._add_core_constraints(cur_pos, cur_vel)
-        self._apply_rules()
+        self._x0.value = np.concatenate(
+            [
+                np.asarray(cur_pos, dtype=float).reshape(3),
+                np.asarray(cur_vel, dtype=float).reshape(3),
+            ]
+        )
 
-        problem = cp.Problem(cp.Minimize(self.cost), self.constraints)
-        problem.solve(solver=cp.OSQP)
+        self._problem.solve(solver=cp.OSQP, warm_start=True)
 
-        if problem.status not in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE):
-            raise RuntimeError(f"MPC solve failed: {problem.status}")
+        if self._problem.status not in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE):
+            raise RuntimeError(f"MPC solve failed: {self._problem.status}")
         if self.x.value is None or self.u.value is None:
             raise RuntimeError("MPC solver returned no solution")
 
@@ -103,14 +113,8 @@ class MPCController(BaseControl):
         # Shape (6, horizon + 1): predicted [position, velocity]
         return np.array(self.x.value, copy=True)
 
-    def _add_core_constraints(self, cur_pos, cur_vel):
-        x0 = np.concatenate(
-            [
-                np.asarray(cur_pos, dtype=float).reshape(3),
-                np.asarray(cur_vel, dtype=float).reshape(3),
-            ]
-        )
-        self.constraints.append(self._x[:, 0] == x0)
+    def _add_core_constraints(self):
+        self.constraints.append(self._x[:, 0] == self._x0)
 
         for k in range(self.horizon):
             self.constraints.append(
@@ -151,11 +155,13 @@ class MPCController(BaseControl):
         steps = list(steps)
         self._check_steps(steps, max_k=self.horizon)
         self._constraint_rules.append((rule, steps))
+        self._problem = None
 
     def add_cost(self, rule: CostRule, steps: Iterable[int]) -> None:
         steps = list(steps)
         self._check_steps(steps, max_k=self.horizon)
         self._cost_rules.append((rule, steps))
+        self._problem = None
 
     def _check_steps(self, steps: list[int], max_k: int) -> None:
         for k in steps:
