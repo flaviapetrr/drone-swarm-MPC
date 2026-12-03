@@ -38,7 +38,7 @@ def tilt_penalty(ctrl: "MPCController", step: int, weights: np.ndarray):
     return cp.sum_squares(cp.multiply(weights, eps))
 
 
-def input_cost(ctrl: "MPCController", step: int, weight: float = 1):
+def input_cost(ctrl: "MPCController", step: int, weight: float = 0.2):
     return weight * cp.sum_squares(ctrl.u[:, step])
 
 # A distance
@@ -47,6 +47,8 @@ def distance_cost(
 ):
     return weight * cp.sum_squares(ctrl.pos(step) - target_pos)
 
+def velocity_cost(ctrl: "MPCController", step: int, weight: float=1.0):
+    return weight * cp.sum_squares(ctrl.vel(step))
 
 def apply(ctrl: "MPCController", target_pos: np.ndarray, horizon: int) -> None:
     LAMBDA_1 = 500.0  # penalty on roll perturbation slack
@@ -61,6 +63,8 @@ def apply(ctrl: "MPCController", target_pos: np.ndarray, horizon: int) -> None:
 
     # Soft tilt limits at steps 1..horizon (the report indexes k from 1 to N)
     ctrl.add_constraint(tilt_bounds, steps=range(1, horizon + 1))
+
+    ctrl.add_cost(velocity_cost, steps=range(0, horizon + 1))
 
 
     # Slack penalty in the cost

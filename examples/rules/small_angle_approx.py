@@ -47,6 +47,8 @@ def distance_cost(
 ):
     return weight * cp.sum_squares(ctrl.pos(step) - target_pos)
 
+def velocity_cost(ctrl: "MPCController", step: int, weight: float):
+    return weight * cp.sum_squares(ctrl.vel(step))
 
 def apply(ctrl: "MPCController", target_pos: np.ndarray, horizon: int) -> None:
     # LAMBDA_1 = 100.0  # penalty on roll perturbation slack

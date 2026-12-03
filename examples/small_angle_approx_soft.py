@@ -18,13 +18,12 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 # We import our drone model and the MPC controller from src/
 from src.drone_model import OurModel
 from src.mpc_controller import MPCController
+from src.mpc_controller_soft import MPCController as MPCControllerSoft
 import pybullet as p
 
 # Here we import the rule set we create, its important to keep it in a seperate file because it
 # allows us to interchange the different rule sets without copying entire example.py
 import examples.rules.small_angle_approx_soft as small_angle_approx_soft
-import examples.rules.small_angle_approx as small_angle_approx
-
 
 
 # IGNORE - Draws points for the future predicitions from MPC
@@ -51,8 +50,8 @@ def draw_prediction_points(client_id, positions, debug_item_ids):
 DRONE = DroneModel.CF2X
 NUM_DRONES = 1
 SIMULATION_FREQ_HZ = 240
-CONTROL_FREQ_HZ = 48
-DURATION_SEC = 3
+CONTROL_FREQ_HZ = 24
+DURATION_SEC = 10
 TARGET_POS = np.array([6.0, 0.0, 1.0])
 HORIZON = 10
 
@@ -79,7 +78,7 @@ env = OurModel(
 )
 
 # The MPCConctoller model, simple stuff really, just important that we use the env.CTRL_TIMESTEP
-controller = MPCController(
+controller = MPCControllerSoft(
     drone_model=DRONE,
     horizon=HORIZON,
     dt=env.CTRL_TIMESTEP,
