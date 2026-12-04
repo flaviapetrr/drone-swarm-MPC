@@ -220,16 +220,15 @@ class MPCController(BaseControl):
         self._apply_rules()
 
         problem = cp.Problem(cp.Minimize(self.cost), self.constraints)
+        self.problem = problem
         problem.solve(
             solver=cp.OSQP,
-            max_iter=50000,
-            eps_abs=1e-4,
-            eps_rel=1e-4,
+            max_iter=100000,
+            eps_abs=1e-3,
+            eps_rel=1e-3,
             polish=True,
             warm_start=True,
         )
-        print("OSQP iters:", problem.solver_stats.num_iters, "status:", problem.status)
-        
         if problem.status not in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE):
             raise RuntimeError(f"MPC solve failed: {problem.status}")
         if self.u[:, 0].value is None:
