@@ -8,7 +8,8 @@ Every obstacle inherits from Obstacle and only has to define:
 - __init__ storing its parameters as attributes with the same names;
 - PARAMS: the names of those constructor parameters;
 - convex_parts().
-It then gets aabb() and to_dict() for free; obstacle_from_dict() rebuilds it.
+It then gets aabb(), to_dict() and from_dict() for free; obstacle_from_dict()
+rebuilds an obstacle of any type from its dictionary.
 """
 
 import numpy as np
@@ -51,6 +52,13 @@ class Obstacle:
         """
         return {"type": type(self).__name__,
                 "params": {name: to_plain(getattr(self, name)) for name in self.PARAMS}}
+
+    @classmethod
+    def from_dict(cls, data):
+        """Rebuild an obstacle of this class from the output of to_dict()."""
+        if data["type"] != cls.__name__:
+            raise ValueError(f"Cannot build a {cls.__name__} from a '{data['type']}' dictionary.")
+        return cls(**data["params"])
 
 
 class Box(Obstacle):
@@ -183,14 +191,16 @@ class Hoop(Obstacle):
         self.yaw = yaw
 
     @classmethod
-    def for_clearance(cls, x, y, z, clearance, kappa, thickness, depth, yaw=0.0):
-        """Build a hoop whose usable opening radius is kappa * clearance [m].
+    def for_clearance(cls, x, y, z, inflation, kappa, thickness, depth, yaw=0.0):
+        """Build a hoop whose usable opening radius is kappa * inflation [m].
+
+        inflation is the radius of the sphere enclosing the formation [m].
 
         The octagon's inner_radius is measured at the corners, while the
         free circle inside it touches the middle of the sides, so
         inner_radius = usable_radius / cos(pi / N_SEGMENTS).
         """
-        usable = kappa * clearance
+        usable = kappa * inflation
         inner_radius = usable / np.cos(np.pi / cls.N_SEGMENTS)
         return cls(x, y, z, inner_radius, thickness, depth, yaw)
 
@@ -262,7 +272,7 @@ OBSTACLE_TYPES = {"Box": Box, "Wall": Wall, "Hoop": Hoop}
 
 def obstacle_from_dict(data):
     """Rebuild an obstacle from the output of its to_dict()."""
-    return OBSTACLE_TYPES[data["type"]](**data["params"])
+    return OBSTACLE_TYPES[data["type"]].from_dict(data)
 
 
 if __name__ == "__main__":
@@ -276,8 +286,8 @@ if __name__ == "__main__":
     beam = Box(center=(5.0, 0.0, 1.5), size=(0.2, 4.0, 0.3))
     print(beam.vertices())
 
-    # Hoop sized for a clearance of 0.815 m with kappa = 0.8 (the group must shrink)
-    hoop = Hoop.for_clearance(x=7.0, y=0.0, z=1.5, clearance=0.815, kappa=0.8,
+    # Hoop sized for inflation = 0.815 m with kappa = 0.8 (the group must shrink)
+    hoop = Hoop.for_clearance(x=7.0, y=0.0, z=1.5, inflation=0.815, kappa=0.8,
                               thickness=0.1, depth=0.1, yaw=np.pi / 4)
     print(f"inner {hoop.inner_radius:.3f}  usable {hoop.usable_radius:.3f}"
           f"  outer {hoop.outer_radius:.3f}")

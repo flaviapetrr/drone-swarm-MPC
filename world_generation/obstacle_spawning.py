@@ -1,13 +1,15 @@
 """Spawn a World inside a gym-pybullet-drones environment.
 
 Run from the repo root:
-    python world_generation/obstacle_spawning.py              # demo world
-    python world_generation/obstacle_spawning.py --json f.json
-    python world_generation/obstacle_spawning.py --seed 0     # random world
+    python -m world_generation.obstacle_spawning --seed 0         # random corridor world
+    python -m world_generation.obstacle_spawning --scene u_trap   # hand-made scene
+    python -m world_generation.obstacle_spawning --json f.json    # saved world
+The demo shows the drones sitting on the ground at their start slots.
+
+Only the floor exists in PyBullet: the arena walls and ceiling are virtual (planner/MPC only).
 """
+
 import argparse
-import os
-import sys
 import time
 
 import numpy as np
@@ -16,17 +18,16 @@ from gym_pybullet_drones.envs.CtrlAviary import CtrlAviary
 from gym_pybullet_drones.utils.enums import DroneModel, Physics
 from gym_pybullet_drones.utils.utils import sync
 
-# Allow "from obstacles import ..." when running this file as a script
-sys.path.append(os.path.dirname(os.path.abspath(__file__)))
-from generators import generate_world  # noqa: E402
-from world import World, demo_world  # noqa: E402
+from world_generation.generators import generate_corridor_world
+from world_generation.scenes import SCENES, make_scene
+from world_generation.world import World
 
-OBSTACLE_COLOR = [0.6, 0.6, 0.6, 1.0]  # grey
-GATE_COLOR = [1.0, 0.5, 0.0, 1.0]      # orange
-VIA_COLOR = [0.0, 0.7, 0.0]            # green debug lines between via points
-NORMAL_COLOR = [1.0, 0.0, 0.0]         # red debug lines along gate normals
+OBSTACLE_COLOR = [0.6, 0.6, 0.6, 1.0]   # grey
+CLEARING_COLOR = [1.0, 0.5, 0.0]        # orange debug lines: clearing circle and axis
+LABEL_COLOR = [0.8, 0.0, 0.0]           # red via point numbers
+CLEARING_SEGMENTS = 48                  # polyline segments per clearing circle
 
-DEMO_DURATION_SEC = 30.0
+DEMO_DURATION_SEC = 20.0
 
 
 def spawn_obstacle(client, obstacle, color=OBSTACLE_COLOR):
@@ -53,68 +54,81 @@ def spawn_obstacle(client, obstacle, color=OBSTACLE_COLOR):
     return body_ids
 
 
-class ObstacleAviary(CtrlAviary):
-    """CtrlAviary whose obstacles come from a World instead of the default URDFs.
+def draw_clearings(client, world):
+    """Debug drawing of the via points: clearing circle at the via point altitude, vertical
+    axis over the full arena height, and the via point label (S, 1..m, G)."""
+    z_lo, z_hi = world.bounds[0, 2], world.bounds[1, 2]
+    labels = ["S"] + [str(i + 1) for i in range(len(world.waypoints))] + ["G"]
+    angles = np.linspace(0, 2 * np.pi, CLEARING_SEGMENTS + 1)
+    for label, wp in zip(labels, world.clearings()):
+        c, r = wp.center, wp.clear_radius
+        circle = np.column_stack([c[0] + r * np.cos(angles), c[1] + r * np.sin(angles),
+                                  np.full_like(angles, c[2])])
+        for a, b in zip(circle[:-1], circle[1:]):
+            p.addUserDebugLine(a, b, CLEARING_COLOR, lineWidth=2, physicsClientId=client)
+        p.addUserDebugLine([c[0], c[1], z_lo], [c[0], c[1], z_hi], CLEARING_COLOR,
+                           lineWidth=1, physicsClientId=client)
+        p.addUserDebugText(label, [c[0], c[1], c[2] + 0.3], LABEL_COLOR, textSize=2,
+                           physicsClientId=client)
 
-    _addObstacles() is called by the parent at every reset() when the env is
-    created with obstacles=True.
+
+class ObstacleAviary(CtrlAviary):
+    """CtrlAviary whose obstacles and drone start positions come from a World.
+
+    The generator graph (world.meta["graph"]) is never drawn: it is privileged information.
     """
 
     def __init__(self, world, **kwargs):
-        # Must be set before super().__init__(), which already calls _addObstacles()
+        # Must be set before super().__init__(): BaseAviary.__init__ calls _housekeeping(),
+        # which calls _addObstacles()
         self.world = world
-        super().__init__(obstacles=True, **kwargs)
+        super().__init__(initial_xyzs=world.drone_starts,
+                         num_drones=len(world.drone_starts),
+                         obstacles=True,
+                         **kwargs)
 
     def _addObstacles(self):
+        """Called by the parent at every reset (obstacles=True)."""
         for obstacle in self.world.obstacles:
             spawn_obstacle(self.CLIENT, obstacle, OBSTACLE_COLOR)
-        for hoop in self.world.gates:
-            spawn_obstacle(self.CLIENT, hoop, GATE_COLOR)
-
         if self.GUI:
-            # Straight lines between consecutive via points
-            via = self.world.via_points()
-            for a, b in zip(via[:-1], via[1:]):
-                p.addUserDebugLine(a, b, VIA_COLOR, lineWidth=2, physicsClientId=self.CLIENT)
-            # Gate crossing directions
-            for hoop in self.world.gates:
-                c = hoop.center()
-                p.addUserDebugLine(c, c + 0.6 * hoop.normal(), NORMAL_COLOR, lineWidth=4,
-                                   physicsClientId=self.CLIENT)
+            draw_clearings(self.CLIENT, self.world)
+
+
+def load_world(args):
+    """World from the command line arguments (--json, --scene or --seed)."""
+    if args.json:
+        return World.load_json(args.json)
+    if args.scene:
+        return make_scene(args.scene)
+    return generate_corridor_world(args.seed)
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--json", help="world JSON file")
-    parser.add_argument("--seed", type=int, help="generate a random world with this seed")
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--seed", type=int, default=0, help="random corridor world (default 0)")
+    source.add_argument("--scene", choices=sorted(SCENES), help="hand-made scene")
+    source.add_argument("--json", help="world JSON file")
+    parser.add_argument("--duration", type=float, default=DEMO_DURATION_SEC, help="[s]")
     args = parser.parse_args()
-    if args.json:
-        world = World.load_json(args.json)
-    elif args.seed is not None:
-        world = generate_world(args.seed)
-    else:
-        world = demo_world()
 
-    # One drone on the ground below the start point, just as a size reference
-    env = ObstacleAviary(
-        world,
-        drone_model=DroneModel.CF2X,
-        num_drones=1,
-        initial_xyzs=np.array([[world.start[0], world.start[1], 0.02]]),
-        physics=Physics.PYB,
-        gui=True,
-    )
-    env.reset()
+    world = load_world(args)
+    t0 = time.perf_counter()
+    env = ObstacleAviary(world, drone_model=DroneModel.CF2X, physics=Physics.PYB, gui=True)
+    print(f"{world.name}: {len(world.obstacles)} obstacles spawned in "
+          f"{time.perf_counter() - t0:.2f} s")
 
-    # Camera looking at the arena centre from the side, slightly above
+    # Camera looking at the arena centre from the start side, from above
     centre = world.bounds.mean(axis=0)
-    p.resetDebugVisualizerCamera(cameraDistance=12.0, cameraYaw=-30.0, cameraPitch=-35.0,
+    p.resetDebugVisualizerCamera(cameraDistance=20.0, cameraYaw=-90.0, cameraPitch=-55.0,
                                  cameraTargetPosition=centre, physicsClientId=env.CLIENT)
 
-    # The drone just sits on the ground (zero motor speeds)
-    action = np.zeros((1, 4))
+    # The drones just sit on the ground (zero motor speeds)
+    action = np.zeros((len(world.drone_starts), 4))
     start = time.time()
-    for i in range(int(DEMO_DURATION_SEC * env.CTRL_FREQ)):
+    for i in range(int(args.duration * env.CTRL_FREQ)):
         env.step(action)
         sync(i, start, env.CTRL_TIMESTEP)
     env.close()
