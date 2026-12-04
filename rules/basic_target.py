@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
 # Simple bounding box for our drone
 # EVERY FUNCTION MUST HAVE ctrl and step as arguments
-def position_bounds(ctrl: "CascadeController" | "SoftMPCController", step: int):
+def position_bounds(ctrl: "CascadeController", step: int):
     return [
         ctrl.pos(step) <= np.array([20.0, 10.0, 20.0]),
         ctrl.pos(step) >= np.array([-20.0, -10.0, -20.0]),
@@ -26,29 +26,29 @@ def position_bounds(ctrl: "CascadeController" | "SoftMPCController", step: int):
 
 
 def input_cost(
-    ctrl: "CascadeController" | "SoftMPCController", step: int, weight: float = 0.2
+    ctrl: "CascadeController", step: int, weight: float = 0.1
 ):
     return weight * cp.sum_squares(ctrl.u[:, step])
 
 
 # A distance
 def distance_cost(
-    ctrl: "CascadeController" | "SoftMPCController",
+    ctrl: "CascadeController",
     step: int,
     target_pos: np.ndarray,
-    weight: float = 1.0,
+    weight: float = 10.0,
 ):
     return weight * cp.sum_squares(ctrl.pos(step) - target_pos)
 
 
 def velocity_cost(
-    ctrl: "CascadeController" | "SoftMPCController", step: int, weight: float = 1.0
+    ctrl: "CascadeController", step: int, weight: float = 1.0
 ):
     return weight * cp.sum_squares(ctrl.vel(step))
 
 
 def apply(
-    ctrl: "CascadeController" | "SoftMPCController",
+    ctrl: "CascadeController",
     target_pos: np.ndarray,
     horizon: int,
 ) -> None:

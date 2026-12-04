@@ -2,6 +2,7 @@ import os
 import time
 
 import numpy as np
+import pybullet as p
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -18,6 +19,26 @@ from src.DRONE.drone_model import OurModel
 from src.MPC.cascade_controller import CascadeController
 from src.MPC.mpc_controller_soft import MPCController as SoftMPCController
 
+# IGNORE - Draws points for the future predicitions from MPC
+def draw_prediction_points(client_id, positions, debug_item_ids):
+    for item_id in debug_item_ids:
+        p.removeUserDebugItem(item_id, physicsClientId=client_id)
+    debug_item_ids.clear()
+
+    points = positions.T.tolist()
+    if not points:
+        return
+
+    item_id = p.addUserDebugPoints(
+        pointPositions=points,
+        pointColorsRGB=[[1.0, 0, 0]] * len(points),
+        pointSize=2,
+        lifeTime=0,
+        physicsClientId=client_id,
+    )
+    debug_item_ids.append(item_id)
+
+
 DRONE = DroneModel.CF2X
 NUM_DRONES = 1
 SIMULATION_FREQ_HZ = 240
@@ -26,7 +47,7 @@ DURATION_SEC = 10
 TARGET_POS = np.array([6.0, 0.0, 1.0])
 
 # CASCADE-MPC
-CASCADE_HORIZON = 15
+CASCADE_HORIZON = 30
 CASCADE_DT = 0.1
 
 initial_xyzs = np.array([[0.0, 0.0, 0.1]])
@@ -40,7 +61,7 @@ cascade_env = OurModel(
     physics=Physics.PYB,
     pyb_freq=SIMULATION_FREQ_HZ,
     ctrl_freq=CONTROL_FREQ_HZ,
-    gui=False,
+    gui=True,
     record=False,
     output_folder="results/",
     obstacles=False,
@@ -76,11 +97,14 @@ apply_basic_target(cascade_mpc, TARGET_POS, CASCADE_HORIZON)
 try:
     # Reset
     casc_obs, casc_info = cascade_env.reset()
-    time.sleep(1)
+    time.sleep(3)
     casc_action = np.zeros((NUM_DRONES, 4))
     start = time.time()
 
     n_casc_mpc = 0
+    prediction_line_ids = []
+
+    client_id = cascade_env.getPyBulletClient()
     for i in range(DURATION_SEC * CONTROL_FREQ_HZ):
         t = i / CONTROL_FREQ_HZ
 
@@ -89,6 +113,14 @@ try:
                 cascade_env.CTRL_TIMESTEP, casc_obs[0], i
             )
         )
+
+        # draw the predicted positions
+        draw_prediction_points(
+            client_id,
+            cascade_mpc._x_pred[0:3, :],
+            prediction_line_ids,
+        )
+
         # cascade runs MPC only every Nth step; solve_time == 0.0 on PID-only steps
         if casc_solve_time > 0.0:
             cascade_solve_times.append(cascade_mpc._problem.solver_stats.solve_time)
@@ -98,6 +130,12 @@ try:
 
         cascade_errors.append(np.linalg.norm(casc_obs[0][0:3] - TARGET_POS))
         cascade_logger.log(drone=0, timestamp=t, state=casc_obs[0])
+
+        cascade_env.render()
+        if cascade_env.GUI:
+            sync(i, start, cascade_env.CTRL_TIMESTEP)
+        if casc_terminated or casc_truncated:
+            break
 
         if casc_terminated or casc_truncated:
             break
