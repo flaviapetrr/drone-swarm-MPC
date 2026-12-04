@@ -1,9 +1,13 @@
-"""World description: arena, obstacles, ordered gates, start and goal.
+"""World description: arena, static obstacles, ordered waypoints, start/goal, drone starts.
 
-The world knows nothing about the drones. The only link with whoever flies
-through it are the two clearance radii (see world_config.py).
+The global planner plans the formation centroid c; every obstacle is inflated by
+`inflation` (the radius of the sphere enclosing the formation, see OBSTACLE_INFLATION in
+world_config.py) and c is treated as a point. Via points for the planner are
+[start, w1, ..., wm, goal]; legs are consecutive pairs. Every via point has a reserved
+clearing: a vertical cylinder of radius clear_radius around it (full arena height) kept
+free of obstacles.
 
-Units: metres and radians, world frame (x forward, y left, z up).
+Units: metres and radians. Frame: world frame (x forward, y left, z up, ground at z = 0).
 """
 
 import json
@@ -11,143 +15,191 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from obstacles import obstacle_from_dict
+from world_generation.geometry import ObstacleSet
+from world_generation.obstacles import obstacle_from_dict
+
+
+def to_plain(value):
+    """Recursively convert numpy arrays/scalars and tuples to JSON-ready Python types."""
+    if isinstance(value, dict):
+        return {str(k): to_plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [to_plain(v) for v in value]
+    if isinstance(value, np.ndarray):
+        return to_plain(value.tolist())
+    if isinstance(value, np.bool_):
+        return bool(value)
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.floating):
+        return float(value)
+    return value
+
+
+def formation_offsets(n, r_f):
+    """Slot offsets d_i = r_f [cos(2 pi i/n), sin(2 pi i/n), 0], shape (n, 3) [m].
+
+    The offsets are fixed in the world frame (the formation does not rotate).
+    """
+    angles = 2 * np.pi * np.arange(n) / n
+    return r_f * np.column_stack([np.cos(angles), np.sin(angles), np.zeros(n)])
+
+
+def drone_starts_from_centroid(start, n, r_f, z):
+    """Initial drone positions (n, 3) [m]: slots around the start centroid, at altitude z."""
+    positions = np.asarray(start, dtype=float)[:3] + formation_offsets(n, r_f)
+    positions[:, 2] = z
+    return positions
+
+
+@dataclass
+class Waypoint:
+    """A via point with its reserved clearing.
+
+    center : (3,) array
+        Centroid position [m], world frame.
+    clear_radius : float
+        Radius of the reserved vertical cylinder around center [m].
+    """
+
+    center: np.ndarray
+    clear_radius: float
+
+    def __post_init__(self):
+        self.center = np.asarray(self.center, dtype=float)
+        self.clear_radius = float(self.clear_radius)
+
+    def to_dict(self):
+        return {"center": self.center.tolist(), "clear_radius": self.clear_radius}
+
+    @classmethod
+    def from_dict(cls, data):
+        return cls(**data)
 
 
 @dataclass
 class World:
     """Everything the planner and the simulator need to know about a scene.
 
-    Attributes
-    ----------
     bounds : (2, 3) array
-        Arena limits [ARENA_MIN, ARENA_MAX] [m].
-    start, goal : (3,) arrays
-        Centroid of the flying group at the start and at the end [m].
-    clearance_nominal, clearance_min : float
-        Radius of the sphere enclosing the group at nominal size and when
-        it is as compact as possible [m].
+        Arena limits [ARENA_MIN, ARENA_MAX] [m]. The ceiling is virtual (planner/MPC only).
     obstacles : list
-        Non-gate obstacles (Wall, Box, ...).
-    gates : list of Hoop
-        Hoops to fly through, in the order they must be crossed.
+        Static obstacles (Box, Wall, ...), each exposing convex_parts().
+    waypoints : list of Waypoint
+        Intermediate mandatory waypoints, in visiting order (start and goal excluded).
+    start, goal : Waypoint
+        Centroid at the start (after take-off) and at the goal, with their clearings.
+    drone_starts : (N, 3) array
+        Initial drone positions on the ground [m].
+    inflation : float
+        Obstacle inflation [m]: c is free iff it is at least this far from every obstacle
+        and from the arena bounds (OBSTACLE_INFLATION in world_config.py).
     name : str
-        Generator or scene that produced the world.
+        Generator or scene name.
     seed : int or None
-        Random seed used by the generator (None for hand-made scenes).
+        Generator seed (None for hand-made scenes).
     params : dict
         Generator parameters actually used.
     meta : dict
-        Extra information (e.g. number of tries).
+        Generator output (e.g. meta["graph"], privileged: the planner must never read it).
+
+    Obstacles are treated as immutable once obstacle_set() has been called (it is cached).
     """
 
     bounds: np.ndarray
-    start: np.ndarray
-    goal: np.ndarray
-    clearance_nominal: float
-    clearance_min: float
-    obstacles: list = field(default_factory=list)
-    gates: list = field(default_factory=list)
+    obstacles: list
+    waypoints: list
+    start: Waypoint
+    goal: Waypoint
+    drone_starts: np.ndarray
+    inflation: float
     name: str = ""
     seed: int | None = None
     params: dict = field(default_factory=dict)
     meta: dict = field(default_factory=dict)
+    _obstacle_set: ObstacleSet | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self):
-        # Accept tuples or lists and store numpy arrays
         self.bounds = np.asarray(self.bounds, dtype=float)
-        self.start = np.asarray(self.start, dtype=float)
-        self.goal = np.asarray(self.goal, dtype=float)
+        self.drone_starts = np.asarray(self.drone_starts, dtype=float).reshape(-1, 3)
+        self.inflation = float(self.inflation)
 
-    def all_obstacles(self):
-        """Obstacles plus gate hoops: everything that must be spawned."""
-        return self.obstacles + self.gates
+    # ---- geometry ---------------------------------------------------------
 
-    def gate_entry_exit(self, hoop):
-        """Entry and exit points of a gate, each (3,) [m].
+    def all_convex_parts(self):
+        """Convex parts of every obstacle: list of (k, 3) world-frame vertex arrays."""
+        return [part for obstacle in self.obstacles for part in obstacle.convex_parts()]
 
-        They lie on the hoop axis, GATE_STANDOFF = depth/2 + clearance_nominal
-        before and after the centre: there the group sphere just clears the ring.
-        """
-        standoff = hoop.depth / 2.0 + self.clearance_nominal
-        return (hoop.center() - standoff * hoop.normal(),
-                hoop.center() + standoff * hoop.normal())
+    def obstacle_set(self):
+        """ObstacleSet of all convex parts (built once, then cached)."""
+        if self._obstacle_set is None:
+            self._obstacle_set = ObstacleSet(self.all_convex_parts())
+        return self._obstacle_set
+
+    # ---- via points -------------------------------------------------------
+
+    def clearings(self):
+        """Via points as Waypoint objects, in order: [start, w1, ..., wm, goal]."""
+        return [self.start, *self.waypoints, self.goal]
 
     def via_points(self):
-        """Ordered points to visit: [start, g1_in, g1_out, ..., goal], shape (2m+2, 3)."""
-        points = [self.start]
-        for hoop in self.gates:
-            points.extend(self.gate_entry_exit(hoop))
-        points.append(self.goal)
-        return np.array(points)
+        """Via point centres [start, w1, ..., wm, goal], shape (m + 2, 3) [m]."""
+        return np.array([wp.center for wp in self.clearings()])
 
-    # ---- Serialization ----------------------------------------------------
+    def legs(self):
+        """Consecutive via point pairs [(a, b), ...], each a (3,) array [m]."""
+        points = self.via_points()
+        return list(zip(points[:-1], points[1:]))
+
+    # ---- serialization ----------------------------------------------------
 
     def to_dict(self):
         """Plain Python dictionary (JSON-ready) that rebuilds the world exactly."""
         return {"name": self.name,
                 "seed": self.seed,
                 "bounds": self.bounds.tolist(),
-                "start": self.start.tolist(),
-                "goal": self.goal.tolist(),
-                "clearance_nominal": float(self.clearance_nominal),
-                "clearance_min": float(self.clearance_min),
                 "obstacles": [o.to_dict() for o in self.obstacles],
-                "gates": [g.to_dict() for g in self.gates],
-                "params": self.params,
-                "meta": self.meta}
+                "waypoints": [w.to_dict() for w in self.waypoints],
+                "start": self.start.to_dict(),
+                "goal": self.goal.to_dict(),
+                "drone_starts": self.drone_starts.tolist(),
+                "inflation": self.inflation,
+                "params": to_plain(self.params),
+                "meta": to_plain(self.meta)}
 
     @classmethod
     def from_dict(cls, data):
-        """Rebuild a world from the output of to_dict()."""
-        data = dict(data)
-        data["obstacles"] = [obstacle_from_dict(o) for o in data["obstacles"]]
-        data["gates"] = [obstacle_from_dict(g) for g in data["gates"]]
-        return cls(**data)
+        """Rebuild a world from the output of to_dict().
+
+        meta["graph"] (if present) gets its nodes back as a (V, 2) array and its edges as
+        a list of tuples, the format written by the generator.
+        """
+        meta = dict(data.get("meta", {}))
+        if "graph" in meta:
+            graph = dict(meta["graph"])
+            graph["nodes"] = np.asarray(graph["nodes"], dtype=float).reshape(-1, 2)
+            graph["edges"] = [tuple(e) for e in graph["edges"]]
+            meta["graph"] = graph
+        return cls(bounds=data["bounds"],
+                   obstacles=[obstacle_from_dict(o) for o in data["obstacles"]],
+                   waypoints=[Waypoint.from_dict(w) for w in data["waypoints"]],
+                   start=Waypoint.from_dict(data["start"]),
+                   goal=Waypoint.from_dict(data["goal"]),
+                   drone_starts=data["drone_starts"],
+                   inflation=data["inflation"],
+                   name=data.get("name", ""),
+                   seed=data.get("seed"),
+                   params=dict(data.get("params", {})),
+                   meta=meta)
 
     def save_json(self, path):
-        """Write the world to a JSON file."""
+        """Write the world to a JSON file. Returns path."""
         with open(path, "w") as f:
             json.dump(self.to_dict(), f, indent=2)
+        return path
 
     @classmethod
     def load_json(cls, path):
         """Read a world written by save_json()."""
         with open(path) as f:
             return cls.from_dict(json.load(f))
-
-
-def demo_world():
-    """Small hand-made world: a wall, a floating beam and two gates."""
-    from obstacles import Box, Hoop, Wall
-
-    return World(
-        bounds=[(0.0, -4.0, 0.0), (14.0, 4.0, 3.0)],
-        start=(1.0, 0.0, 1.0),
-        goal=(13.0, 0.0, 1.0),
-        clearance_nominal=0.815,
-        clearance_min=0.35,
-        obstacles=[Wall(x=3.0, y=-1.5, length=5.0, thickness=0.2, height=3.0, yaw=np.pi / 2),
-                   Box(center=(10.0, 0.0, 2.0), size=(0.2, 8.0, 0.3))],
-        gates=[Hoop.for_clearance(x=6.0, y=1.0, z=1.5, clearance=0.815, kappa=1.2,
-                                  thickness=0.1, depth=0.1),
-               Hoop.for_clearance(x=8.5, y=-1.0, z=1.2, clearance=0.815, kappa=0.8,
-                                  thickness=0.1, depth=0.1, yaw=-np.pi / 6)],
-        name="demo",
-    )
-
-
-if __name__ == "__main__":
-    import os
-    import tempfile
-
-    world = demo_world()
-    np.set_printoptions(precision=3, suppress=True)
-    print("via points:\n", world.via_points())
-
-    # JSON round trip
-    path = os.path.join(tempfile.gettempdir(), "world_demo.json")
-    world.save_json(path)
-    loaded = World.load_json(path)
-    print("JSON round trip ok:", loaded.to_dict() == world.to_dict())
-    print("obstacles to spawn:", [type(o).__name__ for o in loaded.all_obstacles()])

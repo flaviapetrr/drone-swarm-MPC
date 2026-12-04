@@ -1,138 +1,160 @@
-"""All numbers used by the world generation, in one place.
+"""All numbers used by the world generation, in one place (no magic numbers elsewhere).
 
 Units: metres and radians. Frame: world frame of gym-pybullet-drones
 (x forward, y left, z up, ground at z = 0).
 
-The world knows nothing about the drones. The only link with whoever flies
-through it are two clearance radii (radius of the sphere that encloses the
-flying group):
-- CLEARANCE_NOMINAL: the group at its normal size;
-- CLEARANCE_MIN: the group as compact as it can get.
-Openings (wall gaps, hoops) are sized as kappa * CLEARANCE_NOMINAL:
-kappa >= 1 -> the group passes as it is; kappa < 1 -> it has to shrink first.
-An opening is never smaller than CLEARANCE_MIN, so the world stays solvable.
+The global planner plans the formation centroid c. The formation (drones and their
+size included) is enclosed in a sphere of radius
+    OBSTACLE_INFLATION = R_F + R_DRONE + DELTA
+centred at c. Equivalently, every obstacle (and the arena boundary) is inflated by
+OBSTACLE_INFLATION and c is treated as a point: c is free iff it is at least
+OBSTACLE_INFLATION from every obstacle and from the arena bounds.
 
-check_config() verifies that the numbers are consistent with each other.
-It is called by the generators and scenes, not at import time.
+All values are placeholders until the team decides. check_config() verifies that
+they are consistent with each other; it is called by the generators and scenes,
+not at import time.
 """
 
 import numpy as np
 
-# ---- Clearance
-# TODO: compute from the shared team config once the formation is decided
-CLEARANCE_NOMINAL = 0.815  # [m] e.g. formation radius 0.6 + drone 0.065 + margin 0.15
-CLEARANCE_MIN = 0.35       # [m] most compact configuration (placeholder)
+# --- formation (placeholders) ---
+# TODO: move to the shared repo config once the team agrees on these values
+N_DRONES = 8
+R_F = 0.6            # [m] formation radius
+R_DRONE = 0.065      # [m] cf2x.urdf collision cylinder r=0.06, h=0.025 -> enclosing sphere ~0.061
+DELTA = 0.15         # [m] safety margin
+D_MIN = 0.30         # [m] min inter-drone distance
+TRACK_MARGIN = 0.10  # [m] allowance for tracking error between neighbours
+# [m] how much every obstacle is inflated for the centroid planner
+#     (= radius of the sphere enclosing the formation, drone size and margin included)
+OBSTACLE_INFLATION = R_F + R_DRONE + DELTA
 
-# ---- Arena
-ARENA_MIN = (0.0, -4.0, 0.0)
-ARENA_MAX = (14.0, 4.0, 3.0)  # the ceiling z = 3 is virtual (planner/MPC only)
-START = (1.0, 0.0, 1.0)       # centroid of the group after takeoff
-GOAL = (13.0, 0.0, 1.0)
+# --- arena ---
+ARENA_MIN = (0.0, -10.0, 0.0)
+ARENA_MAX = (36.0, 10.0, 4.0)  # the ceiling z = 4 is virtual (planner/MPC only)
+DRONE_START_Z = 0.1           # [m] drones start on the ground, on their slots around the start centroid
+Z_START_GOAL = 1.0            # [m] centroid altitude at start (after take-off) and goal
 
-# ---- Obstacle dimensions
-WALL_THICKNESS = 0.2
-HOOP_THICKNESS = 0.10
+# --- via points ---
+N_WAYPOINTS = 4               # intermediate waypoints (start and goal excluded)
+WP_CLEAR = 2.0                # [m] reserved clearing radius around every via point
+WP_MIN_DY = 2.0               # [m] min |dy| between consecutive via points (start -> w1 -> ... -> wm)
+WP_Z_RANGE = (1.0, 3.0)       # [m] waypoint centroid altitude, uniform
+REGION_MARGIN = 0.3           # [m] extra margin between a clearing and the arena bounds
+START_REGION_DX = 2.0         # [m] start x in [x_min + WP_CLEAR + margin, + START_REGION_DX]; goal mirrored
+WP_BAND_INSET = 4.0           # [m] waypoint x-bands span [x_lo + inset, x_hi - inset]
+WP_SAMPLE_ATTEMPTS = 500
+
+# --- graph and corridors ---
+N_AUX = 15                    # auxiliary junction nodes (target; Poisson-disk may place fewer)
+AUX_SAMPLE_ATTEMPTS = 5000
+KAPPA_CORR = 1.5              # corridor clearance ratio
+CARVE_RES = 0.1               # [m] carving grid resolution
+HALF_W = KAPPA_CORR * OBSTACLE_INFLATION + CARVE_RES * np.sqrt(2) / 2   # [m] carved half-width
+NODE_MIN_DIST = 2 * HALF_W + 1.0                          # [m] min distance between graph nodes
+EDGE_NODE_CLEAR = HALF_W + 0.5                            # [m] edge clearance from non-endpoint aux nodes
+T_WALL = 0.6                  # [m] min wall thickness between non-adjacent corridors
+MIN_WALL_AREA = 0.5           # [m^2] wall blobs smaller than this are removed (made free)
+MIN_ROUTES = 2                # edge-disjoint routes required per leg
+KEEP_PROB = 0.25              # chance of keeping a removable edge during pruning (extra loops, dead ends)
+MAX_TRIES = 300
+
+# --- primitives ---
+WALL_THICKNESS = 0.2          # [m] used by hand-made scenes
+HOOP_THICKNESS = 0.10         # kept for the future waypoint objects
 HOOP_DEPTH = 0.10
-GATE_STANDOFF = HOOP_DEPTH / 2 + CLEARANCE_NOMINAL  # [m] entry/exit points distance from the hoop centre
 
-# ---- Wall layers: full-height walls across the arena (along y) with gaps
-LAYER_X = (3.0, 7.0, 11.0)      # [m] x of each layer
-N_GAPS_RANGE = (1, 3)           # number of gaps per layer (inclusive)
-GAP_MIN_SEPARATION = 0.5       # [m] min wall length between two gaps of the same layer
-MIN_WALL_SEGMENT = 0.3          # [m] shorter wall pieces at the arena edges are dropped
-
-# ---- Gates: one hoop in each zone between two consecutive layers
-GATE_X_JITTER = 0.2             # [m] hoop x = zone midpoint +- this
-GATE_Z_RANGE = (0.8, 2.2)       # [m] allowed heights of the hoop centre
-GATE_YAW_JITTER = 0.0           # [rad] hoop yaw = 0 +- this (crossing along +x)
-
-# ---- Opening sizes: usable radius (or half-width) = kappa * CLEARANCE_NOMINAL
-KAPPA_GAP_RANGE = (0.6, 1.4)    # wall gaps
-KAPPA_GATE_RANGE = (0.6, 1.1)   # hoops
-OPENING_MARGIN = 0.05           # [m] every opening is at least CLEARANCE_MIN + OPENING_MARGIN
-
-# ---- Checks
-CHECK_STEP = 0.05               # [m] segment sampling step
-SOLVABILITY_VOXEL = 0.2         # [m] voxel size of the solvability grid
+# --- checks ---
+CHECK_STEP = 0.05             # [m] segment sampling step
+SOLVABILITY_VOXEL = 0.2       # [m]
 
 
-def min_opening():
-    """Smallest usable opening radius allowed [m]."""
-    return CLEARANCE_MIN + OPENING_MARGIN
+# Parameters computed from others: recomputed by make_params() unless overridden
+_DERIVED = {
+    "OBSTACLE_INFLATION": lambda p: p["R_F"] + p["R_DRONE"] + p["DELTA"],
+    "HALF_W": lambda p: p["KAPPA_CORR"] * p["OBSTACLE_INFLATION"] + p["CARVE_RES"] * np.sqrt(2) / 2,
+    "NODE_MIN_DIST": lambda p: 2 * p["HALF_W"] + 1.0,
+    "EDGE_NODE_CLEAR": lambda p: p["HALF_W"] + 0.5,
+}
 
 
-def hoop_outer_radius(kappa):
-    """Outer radius [m] of a hoop built by Hoop.for_clearance with this kappa."""
-    usable = kappa * CLEARANCE_NOMINAL
-    return usable / np.cos(np.pi / 8) + HOOP_THICKNESS
+def make_params(**overrides):
+    """All UPPER_CASE parameters of this module as a dict, with optional overrides.
+
+    Values are read at call time (so tests can monkeypatch the module). Derived
+    parameters (OBSTACLE_INFLATION, HALF_W, NODE_MIN_DIST, EDGE_NODE_CLEAR) are
+    recomputed from the overridden values unless they are overridden themselves.
+    Raises TypeError on unknown names.
+    """
+    params = {k: v for k, v in globals().items() if k.isupper() and not k.startswith("_")}
+    unknown = set(overrides) - set(params)
+    if unknown:
+        raise TypeError(f"Unknown world parameters: {sorted(unknown)}")
+    params.update(overrides)
+    for name, rule in _DERIVED.items():   # insertion order respects dependencies
+        if name not in overrides:
+            params[name] = rule(params)
+    return params
 
 
-def check_config():
-    """Raise ValueError if the parameters above are inconsistent."""
-    if not 0.0 < CLEARANCE_MIN <= CLEARANCE_NOMINAL:
+def check_config(params=None):
+    """Raise ValueError if the parameters are inconsistent.
+
+    params: dict from make_params(); None checks the module values.
+    """
+    p = make_params() if params is None else params
+
+    # Neighbouring slots on the formation circle must be far enough apart
+    slot_dist = 2 * p["R_F"] * np.sin(np.pi / p["N_DRONES"])
+    if slot_dist < p["D_MIN"] + p["TRACK_MARGIN"]:
         raise ValueError(
-            f"Need 0 < CLEARANCE_MIN ({CLEARANCE_MIN}) <= CLEARANCE_NOMINAL ({CLEARANCE_NOMINAL})."
+            f"Neighbouring formation slots are {slot_dist:.3f} m apart, need at least "
+            f"D_MIN + TRACK_MARGIN = {p['D_MIN'] + p['TRACK_MARGIN']:.3f} m: "
+            f"increase R_F or reduce N_DRONES."
         )
 
-    # START and GOAL must leave room for the group at nominal size inside the arena
-    lo, hi = np.array(ARENA_MIN), np.array(ARENA_MAX)
-    for name, point in (("START", START), ("GOAL", GOAL)):
-        point = np.array(point)
-        margin = min(np.min(point - lo), np.min(hi - point))
-        if margin < CLEARANCE_NOMINAL:
+    # A clearing must contain the whole formation at take-off and landing
+    inflation = p["OBSTACLE_INFLATION"]
+    if p["WP_CLEAR"] < inflation:
+        raise ValueError(f"WP_CLEAR = {p['WP_CLEAR']:.3f} m is smaller than "
+                         f"OBSTACLE_INFLATION = {inflation:.3f} m.")
+
+    if p["KAPPA_CORR"] <= 1:
+        raise ValueError(f"KAPPA_CORR = {p['KAPPA_CORR']} must be > 1 "
+                         f"(corridors wider than the formation).")
+
+    # Centroid altitudes must leave OBSTACLE_INFLATION to the ground and to the ceiling
+    arena_min, arena_max = p["ARENA_MIN"], p["ARENA_MAX"]
+    z_lo, z_hi = arena_min[2] + inflation, arena_max[2] - inflation
+    z_start = p["Z_START_GOAL"]
+    for name, (a, b) in (("WP_Z_RANGE", p["WP_Z_RANGE"]), ("Z_START_GOAL", (z_start, z_start))):
+        if not (z_lo <= a <= b <= z_hi):
             raise ValueError(
-                f"{name} = {tuple(point)} is {margin:.3f} m from the arena bounds, "
-                f"need at least CLEARANCE_NOMINAL = {CLEARANCE_NOMINAL:.3f} m."
+                f"{name} = {(a, b) if a != b else a} must lie in "
+                f"[OBSTACLE_INFLATION, ceiling - OBSTACLE_INFLATION] = "
+                f"[{z_lo:.3f}, {z_hi:.3f}] m."
             )
 
-    # The smallest opening must still let the compact group through
-    for name, (k_lo, k_hi) in (("KAPPA_GAP_RANGE", KAPPA_GAP_RANGE),
-                               ("KAPPA_GATE_RANGE", KAPPA_GATE_RANGE)):
-        if not 0.0 < k_lo <= k_hi:
-            raise ValueError(f"{name} = {(k_lo, k_hi)} must satisfy 0 < min <= max.")
-        if k_lo * CLEARANCE_NOMINAL < min_opening():
-            raise ValueError(
-                f"{name} min gives an opening of {k_lo * CLEARANCE_NOMINAL:.3f} m, "
-                f"smaller than CLEARANCE_MIN + OPENING_MARGIN = {min_opening():.3f} m: "
-                f"the compact group would not fit."
-            )
-
-    # A layer must have room for its gaps even when they are all as wide as possible
-    n_max = N_GAPS_RANGE[1]
-    needed = n_max * 2.0 * KAPPA_GAP_RANGE[1] * CLEARANCE_NOMINAL + (n_max - 1) * GAP_MIN_SEPARATION
-    width = ARENA_MAX[1] - ARENA_MIN[1]
-    if not 1 <= N_GAPS_RANGE[0] <= N_GAPS_RANGE[1]:
-        raise ValueError(f"N_GAPS_RANGE = {N_GAPS_RANGE} must satisfy 1 <= min <= max.")
-    if needed > width:
+    # Start/goal regions and waypoint x-bands must have positive width
+    margin = p["WP_CLEAR"] + p["REGION_MARGIN"]
+    x_lo, x_hi = arena_min[0] + margin, arena_max[0] - margin
+    y_lo, y_hi = arena_min[1] + margin, arena_max[1] - margin
+    dx = p["START_REGION_DX"]
+    if dx <= 0 or x_hi - x_lo < dx or y_hi <= y_lo:
         raise ValueError(
-            f"{n_max} gaps of max width plus separations need {needed:.2f} m, "
-            f"but the arena is only {width:.2f} m wide: reduce N_GAPS_RANGE max, "
-            f"KAPPA_GAP_RANGE max or GAP_MIN_SEPARATION."
+            f"Start/goal regions are empty: x range [{x_lo:.2f}, {x_hi:.2f}], "
+            f"y range [{y_lo:.2f}, {y_hi:.2f}], START_REGION_DX = {dx}."
         )
-
-    # The biggest hoop must fit between the ground and the ceiling inside GATE_Z_RANGE
-    r_out = hoop_outer_radius(KAPPA_GATE_RANGE[1])
-    z_lo = max(GATE_Z_RANGE[0], r_out)
-    z_hi = min(GATE_Z_RANGE[1], ARENA_MAX[2] - r_out)
-    if z_lo > z_hi:
+    n_wp, inset = p["N_WAYPOINTS"], p["WP_BAND_INSET"]
+    if n_wp > 0 and x_hi - x_lo - 2 * inset <= 0:
         raise ValueError(
-            f"The biggest hoop (outer radius {r_out:.2f} m) does not fit in GATE_Z_RANGE = "
-            f"{GATE_Z_RANGE} between the ground and the ceiling."
+            f"Waypoint x-bands are empty: [{x_lo + inset:.2f}, {x_hi - inset:.2f}] "
+            f"split into {n_wp} bands: reduce WP_BAND_INSET or WP_CLEAR."
         )
-
-    # Gate entry/exit points must leave CLEARANCE_NOMINAL to the closest wall
-    for x_a, x_b in zip(LAYER_X[:-1], LAYER_X[1:]):
-        room = (x_b - x_a) / 2 - GATE_X_JITTER - GATE_STANDOFF - WALL_THICKNESS / 2
-        if room < CLEARANCE_NOMINAL:
-            raise ValueError(
-                f"Zone between layers {x_a} and {x_b} is too short: gate entry/exit "
-                f"points would be {room:.3f} m from a wall, need {CLEARANCE_NOMINAL:.3f} m."
-            )
 
 
 if __name__ == "__main__":
     check_config()
-    print(f"nominal clearance = {CLEARANCE_NOMINAL:.3f} m, min opening = {min_opening():.3f} m")
-    print(f"gap radius range  = {KAPPA_GAP_RANGE[0] * CLEARANCE_NOMINAL:.3f}"
-          f" - {KAPPA_GAP_RANGE[1] * CLEARANCE_NOMINAL:.3f} m")
+    print(f"OBSTACLE_INFLATION = {OBSTACLE_INFLATION:.3f} m, HALF_W = {HALF_W:.3f} m, "
+          f"NODE_MIN_DIST = {NODE_MIN_DIST:.3f} m")
     print("config OK")
