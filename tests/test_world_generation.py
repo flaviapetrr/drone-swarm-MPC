@@ -11,7 +11,7 @@ import pytest
 from world_generation import world_config as cfg
 from world_generation.geometry import (ConvexPart, ObstacleSet, in_bounds, is_point_free,
                                        is_segment_free, segment_point_distance_2d,
-                                       segment_segment_distance_2d)
+                                       segment_segment_distance_2d, segments_cross_2d)
 from world_generation.obstacles import Box, Hoop, Wall, obstacle_from_dict
 from world_generation.validation import check_solvable, validate_world
 from world_generation.world import (Waypoint, World, drone_starts_from_centroid,
@@ -268,6 +268,13 @@ def test_segment_point_distance_2d_brute_force():
     np.testing.assert_allclose(segment_point_distance_2d([[3.0, 4.0]], [0, 0], [0, 0]), [5.0])
 
 
+def test_segments_cross_2d():
+    assert segments_cross_2d((0, 0), (2, 2), (0, 2), (2, 0))          # X
+    assert not segments_cross_2d((0, 0), (1, 0), (0, 1), (1, 1))      # parallel
+    assert not segments_cross_2d((0, 0), (1, 1), (1, 1), (2, 0))      # shared endpoint
+    assert not segments_cross_2d((0, 0), (1, 0), (2, -1), (2, 1))     # would cross if extended
+
+
 def test_segment_segment_distance_2d_brute_force():
     rng = np.random.default_rng(5)
     checked = 0
@@ -506,6 +513,25 @@ def test_corridor_world(seed):
     # (c) routes and Euler
     assert min(meta["routes_per_leg"]) >= p["MIN_ROUTES"]
     assert meta["n_islands"] == meta["cycle_rank"]
+
+    # (d) no dead ends, no isolated corridors, little wasted wall
+    from world_generation import generators as gen
+    deg = np.zeros(len(nodes), dtype=int)
+    for a, b in edges:
+        deg[a] += 1
+        deg[b] += 1
+    assert np.all(deg[deg > 0] >= 2), "dead end"
+    used = np.flatnonzero(deg > 0)
+    assert len(used) == len(nodes), "node without edges"
+    adj = np.zeros((len(nodes), len(nodes)))
+    for a, b in edges:
+        adj[a, b] = 1
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import connected_components
+    assert connected_components(csr_matrix(adj), directed=False)[0] == 1, "isolated corridor"
+    occ = gen.carve(nodes, edges, via_nodes, p)
+    assert gen.wasted_fraction(occ, p) <= p["MAX_WASTED_FRACTION"]
+    assert meta["wasted_fraction"] == pytest.approx(gen.wasted_fraction(occ, p))
 
     # Via points progress along x and are not aligned (start -> last waypoint)
     via = world.via_points()
