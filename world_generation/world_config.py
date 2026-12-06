@@ -59,6 +59,13 @@ MIN_ROUTES = 2                # edge-disjoint routes required per leg
 KEEP_PROB = 0.25              # chance of keeping a removable edge during pruning (extra loops, dead ends)
 MAX_TRIES = 300
 
+# --- graph completion after pruning: no dead ends, no wasted wall ---
+NEW_EDGE_MAX_LEN = 12.0       # [m] max length of an edge added after pruning
+MAX_WALL_THICKNESS = 2.0      # [m] fill target: wall farther than this from a free cell is wasted
+MAX_FILL_ATTEMPTS = 40        # fill nodes tried per world
+FILL_BAN_RADIUS = 3.0         # [m] a tried fill point excludes this disk from later attempts
+MAX_WASTED_FRACTION = 0.10    # reject worlds whose wasted wall exceeds this fraction of the arena
+
 # --- primitives ---
 WALL_THICKNESS = 0.2          # [m] used by hand-made scenes
 HOOP_THICKNESS = 0.10         # kept for the future waypoint objects

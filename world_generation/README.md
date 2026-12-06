@@ -229,12 +229,26 @@ gives the same world. All graph work is 2D (2.5D world). Each try runs these ste
    - non-adjacent corridors must keep a wall of at least `T_WALL` between them.
 3. **Pruning**: random edge removal while every leg keeps `>= MIN_ROUTES` edge-disjoint routes
    that avoid the other via points (unit max flow). Each removable edge is kept with probability
-   `KEEP_PROB`. Dead ends stay as distractors.
+   `KEEP_PROB`.
+3b. **Completion** (`complete_graph`): every corridor must lead somewhere and no space is
+   wasted.
+   - Isolated pieces are connected to the main graph, or removed.
+   - Each dead end is connected to the nearest node with a valid edge, or removed.
+   - Aux nodes left without edges are dropped.
+   - **Fill nodes** are added at the point where the wall is thickest, inside the aux region
+     (not on the arena border). A fill node is kept only if it gets at least 2 edges.
+     This repeats until no wall is thicker than `MAX_WALL_THICKNESS`, or `MAX_FILL_ATTEMPTS`
+     runs out.
+
+   Every new edge passes the same filters as the Delaunay edges, plus a no-crossing test, and
+   must keep the Euler check. Carving is incremental: a candidate edge only re-carves the cells
+   around it.
 4. **Carving** on a 10 cm grid. A cell is free if it lies within `HALF_W` of an edge, or within
    `WP_CLEAR + CARVE_RES·√2/2 + CHECK_STEP/2` of a via point. The last term is the validation's
    Lipschitz margin, an addition to the spec. Tiny wall blobs are removed.
 5. **Euler check**: the number of wall islands must equal the cycle rank of the graph, so every
-   loop encloses a wall.
+   loop encloses a wall. **Wasted wall check**: the share of the arena covered by wall farther
+   than `MAX_WALL_THICKNESS` from any free cell must be at most `MAX_WASTED_FRACTION` (10%).
 6. **Walls**: a greedy rectangle cover becomes full-height `Box`es (400–650 per world).
 7. **World**:
    - waypoint altitudes are uniform in `WP_Z_RANGE`;
@@ -253,18 +267,24 @@ Guarantees, before trusses:
 - **(a)** every graph edge is `>= KAPPA_CORR · inflation` from every wall;
 - **(b)** an object inside a clearing stays `>= KAPPA_CORR · inflation` from the other legs'
   corridors;
-- **(c)** every leg has `>= MIN_ROUTES` routes in different homotopy classes.
+- **(c)** every leg has `>= MIN_ROUTES` routes in different homotopy classes;
+- **(d)** there are no dead ends and no isolated corridors, and wasted wall is at most 10% of the
+  arena.
 
 Seeds 0–49 all succeed (arena 36 × 20 m, 4 waypoints, 15 auxiliary nodes):
 
 | Metric | Min | Median | p95 | Max |
 |---|---|---|---|---|
 | Tries | 1 | 2 | 9 | 16 |
-| Boxes | 405 | 546 | 632 | 649 |
-| Graph path length start → goal [m] | 44 | 62 | 83 | 90 |
+| Boxes | 494 | 576 | 664 | 684 |
+| Wasted wall (% of the arena) | 1 | 4 | 7 | 9 |
+| Fill nodes | 2 | 4 | 7 | 8 |
+| Graph path length start → goal [m] | 44 | 58 | 80 | 86 |
 | Blocked legs (out of 5) | 2 | 4 | 5 | 5 |
 
-A world takes 0.9 s to generate (median), and at most 1.1 s. With the earlier 24 × 14 m arena
+A world takes 1.5 s to generate (median), and at most 1.8 s. Before the completion step, wasted
+wall averaged 17% of the arena (up to 26%), with solid blocks up to 10 m thick; seeds that had
+dead ends kept them as distractors. With the earlier 24 × 14 m arena
 (3 waypoints, 7 auxiliary nodes) a world needed a median of 31 tries and had about 270 boxes; the
 maze was much simpler, with essentially two routes per leg.
 
@@ -337,11 +357,11 @@ covers:
   gap, a partial-height wall, and the `fill_clearings` effect (a leg whose only passage is another
   waypoint's clearing);
 - generator determinism, JSON round trip and bad arguments;
-- **seeds 0–49** (marked `slow`): valid, solvable, a blocked leg, guarantees (a), (b) and (c),
+- **seeds 0–49** (marked `slow`): valid, solvable, a blocked leg, guarantees (a), (b), (c) and (d),
   waypoints ordered in x and not aligned;
 - every scene is valid and solvable, and `u_trap` blocks the straight line;
 - smoke tests: plots run, and `ObstacleAviary` (PyBullet DIRECT) spawns one body per part with the
   drones at their slots.
 
-The full suite takes about 1.5 minutes. The step 1–2 tests use a fixed 24 × 14 × 4 m test arena,
+The full suite takes about 2 minutes. The step 1–2 tests use a fixed 24 × 14 × 4 m test arena,
 so they do not depend on the config arena. To skip the 50 seeds, run `pytest -m "not slow"`.

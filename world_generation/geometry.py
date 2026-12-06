@@ -231,6 +231,13 @@ def segment_point_distance_2d(points, a, b):
     return np.linalg.norm(points - (a + t[:, None] * ab), axis=1)
 
 
+def segments_cross_2d(a, b, c, d):
+    """True if the 2D segments a-b and c-d properly cross (touching endpoints do not count)."""
+    def orient(p, q, r):
+        return np.sign((q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]))
+    return bool(orient(a, b, c) * orient(a, b, d) < 0 and orient(c, d, a) * orient(c, d, b) < 0)
+
+
 def segment_segment_distance_2d(a, b, c, d):
     """Distance [m] between the 2D segments a-b and c-d.
 
