@@ -4,11 +4,11 @@ import numpy as np
 import cvxpy as cp
 
 if TYPE_CHECKING:
-    from src.MPC.mpc_controller_soft import MPCController
+    from src.mpc_template import ControllerTemplate
 
 
 def position_bounds(
-    ctrl: "MPCController",
+    ctrl: "ControllerTemplate",
     step: int,
     pos_min: np.ndarray,
     pos_max: np.ndarray,
@@ -20,21 +20,21 @@ def position_bounds(
 
 
 def distance_cost(
-    ctrl: "MPCController", step: int, target_pos: np.ndarray, weight: float
+    ctrl: "ControllerTemplate", step: int, target_pos: np.ndarray, weight: float
 ):
     return weight * cp.sum_squares(ctrl.pos(step) - target_pos)
 
 
-def velocity_cost(ctrl: "MPCController", step: int, weight: float):
+def velocity_cost(ctrl: "ControllerTemplate", step: int, weight: float):
     return weight * cp.sum_squares(ctrl.vel(step))
 
 
-def input_cost(ctrl: "MPCController", step: int, weight: float):
+def input_cost(ctrl: "ControllerTemplate", step: int, weight: float):
     return weight * cp.sum_squares(ctrl.u[:, step])
 
 
 def apply(
-    ctrl: "MPCController",
+    ctrl: "ControllerTemplate",
     target_pos: np.ndarray,
     horizon: int,
     pos_min: np.ndarray,

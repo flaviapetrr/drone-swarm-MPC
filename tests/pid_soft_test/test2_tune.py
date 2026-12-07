@@ -7,8 +7,10 @@ Grid — 8 cells, horizon x ctrl_freq. Full horizon sweep at the current 24 Hz
 (sparse -> dense: 12..48 covers 0.5 s..2 s windows); at 48 Hz only the three
 horizons matching 0.31 s/0.5 s/0.75 s windows, since 48 Hz doubles solves:
     (12,24) (15,24) (24,24) (36,24) (48,24) (15,48) (24,48) (36,48)
-SOFT_DT is always 1/ctrl_freq (controller dt guard). Rules: basic_target +
-test_soft_angle tilt slack (lambda=50), applied once per cell. Target static
+SOFT_DT is always 1/ctrl_freq (matches env timestep; the controller's dt
+guard is currently disabled but do not rely on it). Rules: soft_target +
+soft_angle tilt slack (lambda=1000), applied once per cell BEFORE the first
+solve (the soft problem is built once there and cached). Target static
 [6,0,1], 10 s per cell. A cell whose solve raises (e.g. env/solver failure) or
 whose env terminates is completed=False with partial data salvaged.
 
@@ -28,14 +30,14 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
-from rules.test_soft_angle import apply as apply_soft_angles
+from rules.soft_angle import apply as apply_soft_angles
 from rules.basic_target import apply as apply_basic_target
 
 from gym_pybullet_drones.utils.enums import DroneModel, Physics
 from gym_pybullet_drones.utils.Logger import Logger
 
 from src.DRONE.drone_model import OurModel
-from src.MPC.mpc_controller_soft import MPCController as SoftMPCController
+from src.MPC.FULL.controller import FullMPCController as SoftMPCController
 
 DRONE = DroneModel.CF2X
 NUM_DRONES = 1
@@ -86,7 +88,7 @@ for horizon, ctrl_freq in GRID:
         controller = SoftMPCController(
             drone_model=DRONE,
             horizon=horizon,
-            dt=1.0 / ctrl_freq,
+            dt=env.CTRL_TIMESTEP,
             min_rpm=0.0,
             max_rpm=env.MAX_RPM,
             hover_rpm=env.HOVER_RPM,
@@ -96,8 +98,8 @@ for horizon, ctrl_freq in GRID:
             num_drones=NUM_DRONES,
             output_folder=r"./results/test2/",
         )
-        apply_basic_target(controller, TARGET_POS, horizon)
-        apply_soft_angles(controller, TARGET_POS, horizon)
+        apply_basic_target(controller)
+        apply_soft_angles(controller)
 
         obs, _ = env.reset()
         time.sleep(1)

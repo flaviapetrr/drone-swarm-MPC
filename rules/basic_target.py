@@ -12,54 +12,48 @@ import cvxpy as cp
 # This means YOU DO NOT NEED TO IMPLEMENT THEM, if you need to change something lmk
 
 if TYPE_CHECKING:
-    from src.MPC.cascade_controller import CascadeController
-    from src.MPC.mpc_controller_soft import MPCController as SoftMPCController
+    from src.mpc_template import ControllerTemplate
 
 
 # Simple bounding box for our drone
 # EVERY FUNCTION MUST HAVE ctrl and step as arguments
-def position_bounds(ctrl: "CascadeController", step: int):
+def position_bounds(ctrl: "ControllerTemplate", step: int):
     return [
         ctrl.pos(step) <= np.array([20.0, 10.0, 20.0]),
         ctrl.pos(step) >= np.array([-20.0, -10.0, -20.0]),
     ]
 
 
-def input_cost(
-    ctrl: "CascadeController", step: int, weight: float = 0.1
-):
+def input_cost(ctrl: "ControllerTemplate", step: int, weight: float = 0.1):
     return weight * cp.sum_squares(ctrl.u[:, step])
 
 
 # A distance
 def distance_cost(
-    ctrl: "CascadeController",
+    ctrl: "ControllerTemplate",
     step: int,
-    target_pos: np.ndarray,
     weight: float = 10.0,
 ):
-    return weight * cp.sum_squares(ctrl.pos(step) - target_pos)
+    tgt = ctrl.xtarget
+    return weight * cp.sum_squares(ctrl.pos(step) - tgt)
 
 
-def velocity_cost(
-    ctrl: "CascadeController", step: int, weight: float = 1.0
-):
+def velocity_cost(ctrl: "ControllerTemplate", step: int, weight: float = 1.0):
     return weight * cp.sum_squares(ctrl.vel(step))
 
 
 def apply(
-    ctrl: "CascadeController",
-    target_pos: np.ndarray,
-    horizon: int,
+    ctrl: "ControllerTemplate",
 ) -> None:
-    # Hard position limits at steps 0..horizon-1
-    ctrl.add_constraint(position_bounds, steps=range(0, horizon))
 
-    ctrl.add_cost(velocity_cost, steps=range(0, horizon + 1))
+    # Hard position limits at steps 0..horizon-1
+    ctrl.add_constraint(position_bounds, steps=range(0, ctrl.horizon))
+
+    ctrl.add_cost(velocity_cost, steps=range(0, ctrl.horizon + 1))
 
     # Tracking and effort, unchanged
     ctrl.add_cost(
-        lambda c, k: distance_cost(c, k, target_pos=target_pos),
-        steps=range(0, horizon + 1),
+        distance_cost,
+        steps=range(0, ctrl.horizon + 1),
     )
-    ctrl.add_cost(input_cost, steps=range(0, horizon))
+    ctrl.add_cost(input_cost, steps=range(0, ctrl.horizon))

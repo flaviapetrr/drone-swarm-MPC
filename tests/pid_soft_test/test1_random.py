@@ -6,17 +6,15 @@ sphere r=2.0 around [0,0,2], z clamped >= 0.2, tracked in order.
 --only cascade|soft flies a single controller (other env never constructed);
 waypoints are deterministic (fixed seed) so both processes see the same ones.
 
-Target-change mechanism: rules/basic_target.py bakes target_pos into a closure
-at apply() time, so re-applying per waypoint would DUPLICATE the distance
-cost/constraint rules (bad). Instead we apply each rule set exactly once with a
-shared mutable numpy array; per waypoint we do `target[:] = wp` in place and set
-`cascade_mpc._problem = None` (the same invalidation add_constraint/add_cost
-use) to force the cascade problem rebuild. The soft controller rebuilds its
-problem from rules on every solve, so the in-place update is picked up directly.
+Target-change mechanism: each controller's rule set is applied once before the
+first solve. Cascade receives each waypoint via its named `target_pos` argument,
+which updates its target Parameter without rebuilding the cached QP. Soft MPC
+also refreshes its target Parameter on every call.
 
 Waypoint advance rule (shared by both controllers so envs stay in sync):
-next waypoint when BOTH have been inside 0.3 m of it, or after 8 s (192 steps).
-Per-controller capture time = first step whose distance < 0.3 m; NaN if never.
+next waypoint when BOTH have stayed within 0.3 m and below 0.1 m/s for 1 s,
+or after 8 s (192 steps). Per-controller settle time is when the full dwell
+completes; NaN if never.
 
 Run from tests/pid_soft_test with
 PYTHONPATH=<repo>/tests/pid_soft_test:<repo> ..../../.venv/bin/python test1_random.py
@@ -32,15 +30,16 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
-from rules.test_soft_angle import apply as apply_soft_angles
+from rules.soft_angle import apply as apply_soft_angles
 from rules.basic_target import apply as apply_basic_target
+from settling import update_settle_count
 
 from gym_pybullet_drones.utils.enums import DroneModel, Physics
 from gym_pybullet_drones.utils.Logger import Logger
 
 from src.DRONE.drone_model import OurModel
-from src.MPC.cascade_controller import CascadeController
-from src.MPC.mpc_controller_soft import MPCController as SoftMPCController
+from src.MPC.CASCADE.controller import CascadeController
+from src.MPC.FULL.controller import FullMPCController as SoftMPCController
 
 DRONE = DroneModel.CF2X
 NUM_DRONES = 1
@@ -59,12 +58,14 @@ RUN_CASCADE = ONLY in ("both", "cascade")
 RUN_SOFT = ONLY in ("both", "soft")
 
 N_WAYPOINTS = int(_argv[0] if _argv else os.environ.get("N_WAYPOINTS", 100))
-CAPTURE_R = 0.3            # m
+CAPTURE_R = 0.3  # m
+SETTLE_SPEED = 0.1  # m/s
+SETTLE_DURATION = 1.0  # s
+SETTLE_STEPS = int(SETTLE_DURATION * CONTROL_FREQ_HZ)
 WP_CAP_STEPS = 8 * CONTROL_FREQ_HZ  # 8 s per waypoint
 
-# SOFT-MPC (same window as test_model.py)
-SOFT_HORIZON = int(1.5 * CONTROL_FREQ_HZ)
-SOFT_DT = 1.0 / CONTROL_FREQ_HZ
+# SOFT-MPC (same fixed horizon as example_soft.py)
+SOFT_HORIZON = 15
 
 # CASCADE-MPC (same params as test_model.py)
 CASCADE_HORIZON = 15
@@ -140,6 +141,7 @@ if RUN_SOFT:
         user_debug_gui=False,
     )
 
+    SOFT_DT = soft_env.CTRL_TIMESTEP
     soft_mpc = SoftMPCController(
         drone_model=DRONE,
         horizon=SOFT_HORIZON,
@@ -155,18 +157,18 @@ if RUN_SOFT:
         output_folder=r"./results/test1/soft/",
     )
 
-# One shared mutable target array per controller — rules applied ONCE.
-casc_target = waypoints[0].copy()
+# Rules applied ONCE, and strictly before the first solve (the soft problem is
+# cached after it builds).
 soft_target = waypoints[0].copy()
 if RUN_CASCADE:
-    apply_basic_target(cascade_mpc, casc_target, CASCADE_HORIZON)
+    apply_basic_target(cascade_mpc)
 if RUN_SOFT:
-    apply_basic_target(soft_mpc, soft_target, SOFT_HORIZON)
-    apply_soft_angles(soft_mpc, soft_target, SOFT_HORIZON)
+    apply_basic_target(soft_mpc)
+    apply_soft_angles(soft_mpc)
 
 cascade_errors, cascade_solve_times = [], []
 soft_errors, soft_solve_times = [], []
-casc_captured = np.full(N_WAYPOINTS, np.nan)  # capture time [s], NaN = never
+casc_captured = np.full(N_WAYPOINTS, np.nan)  # settle time [s], NaN = never
 soft_captured = np.full(N_WAYPOINTS, np.nan)
 
 step = 0
@@ -184,27 +186,29 @@ try:
     for wi, wp in enumerate(waypoints):
         if fell:
             break
-        if RUN_CASCADE:
-            casc_target[:] = wp
-            cascade_mpc._problem = None  # force rebuild with new baked target
         if RUN_SOFT:
             soft_target[:] = wp
         print(f"[wp {wi}] target {np.round(wp, 2)}", flush=True)
 
         got_c = not RUN_CASCADE
         got_s = not RUN_SOFT
+        casc_settle_count = 0
+        soft_settle_count = 0
         for i in range(WP_CAP_STEPS):
             t = step / CONTROL_FREQ_HZ
 
             if RUN_CASCADE:
-                (casc_action[0, :], _, _), casc_solve_time = (
-                    cascade_mpc.computeControlFromState(
-                        cascade_env.CTRL_TIMESTEP, casc_obs[0], step
-                    )
+                casc_action[0, :], _, _ = cascade_mpc.computeControlFromState(
+                    cascade_env.CTRL_TIMESTEP,
+                    casc_obs[0],
+                    step,
+                    target_pos=wp,
                 )
-                # cascade solves MPC only every Nth step; solve_time == 0.0 otherwise
-                if casc_solve_time > 0.0:
-                    cascade_solve_times.append(cascade_mpc._problem.solver_stats.solve_time)
+                # Cascade solves only on MPC ticks; PID-only steps have no solve stats.
+                if step % cascade_mpc._pid_steps_per_mpc == 0:
+                    cascade_solve_times.append(
+                        cascade_mpc.problem.solver_stats.solve_time
+                    )
             if RUN_SOFT:
                 soft_action[0, :] = soft_mpc.computeControlFromState(
                     soft_env.CTRL_TIMESTEP, soft_obs[0], soft_target
@@ -220,18 +224,32 @@ try:
 
             if RUN_CASCADE:
                 d_c = np.linalg.norm(casc_obs[0][0:3] - wp)
+                casc_settle_count = update_settle_count(
+                    casc_settle_count,
+                    d_c,
+                    np.linalg.norm(casc_obs[0][10:13]),
+                    CAPTURE_R,
+                    SETTLE_SPEED,
+                )
                 cascade_errors.append(d_c)
                 cascade_logger.log(drone=0, timestamp=t, state=casc_obs[0])
-                if not got_c and d_c < CAPTURE_R:
+                if not got_c and casc_settle_count >= SETTLE_STEPS:
                     got_c = True
-                    casc_captured[wi] = i / CONTROL_FREQ_HZ
+                    casc_captured[wi] = (i + 1) / CONTROL_FREQ_HZ
             if RUN_SOFT:
                 d_s = np.linalg.norm(soft_obs[0][0:3] - wp)
+                soft_settle_count = update_settle_count(
+                    soft_settle_count,
+                    d_s,
+                    np.linalg.norm(soft_obs[0][10:13]),
+                    CAPTURE_R,
+                    SETTLE_SPEED,
+                )
                 soft_errors.append(d_s)
                 soft_logger.log(drone=0, timestamp=t, state=soft_obs[0])
-                if not got_s and d_s < CAPTURE_R:
+                if not got_s and soft_settle_count >= SETTLE_STEPS:
                     got_s = True
-                    soft_captured[wi] = i / CONTROL_FREQ_HZ
+                    soft_captured[wi] = (i + 1) / CONTROL_FREQ_HZ
 
             if got_c and got_s:
                 break
@@ -250,6 +268,10 @@ finally:
             solve_times=cascade_solve_times,
             waypoints=waypoints,
             captured=casc_captured,
+            capture_radius=CAPTURE_R,
+            speed_threshold=SETTLE_SPEED,
+            settle_duration=SETTLE_DURATION,
+            settle_samples=SETTLE_STEPS,
         )
     if RUN_SOFT:
         soft_env.close()
@@ -259,6 +281,10 @@ finally:
             solve_times=soft_solve_times,
             waypoints=waypoints,
             captured=soft_captured,
+            capture_radius=CAPTURE_R,
+            speed_threshold=SETTLE_SPEED,
+            settle_duration=SETTLE_DURATION,
+            settle_samples=SETTLE_STEPS,
         )
     for name, errors, solve_times, captured in [
         (n, e, s, c)
@@ -271,8 +297,8 @@ finally:
         n_cap = int(np.sum(~np.isnan(captured)))
         cap_t = captured[~np.isnan(captured)]
         print(
-            f"[{name}] waypoints captured: {n_cap}/{len(captured)}, "
-            f"mean capture time: {np.mean(cap_t) if len(cap_t) else float('nan'):.2f} s, "
+            f"[{name}] waypoints settled: {n_cap}/{len(captured)}, "
+            f"mean settle time: {np.mean(cap_t) if len(cap_t) else float('nan'):.2f} s, "
             f"final error: {errors[-1] if errors else float('nan'):.3f} m, "
             f"mean solve: {1000 * np.mean(solve_times) if solve_times else 0:.1f} ms "
             f"(over {len(solve_times)} MPC solves, {step} sim steps)"

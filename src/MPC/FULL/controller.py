@@ -1,18 +1,23 @@
 from collections.abc import Callable, Iterable, Sequence
 
+from src.MPC.FULL.core_rules import apply_core_rules
 from gym_pybullet_drones.control.BaseControl import BaseControl
 from gym_pybullet_drones.utils.enums import DroneModel
 
 import cvxpy as cp
 import numpy as np
-
-ConstraintRule = Callable[
-    ["MPCController", int], cp.Constraint | Sequence[cp.Constraint]
-]
-CostRule = Callable[["MPCController", int], cp.Expression]
+from scipy.linalg import expm
 
 
-class MPCDynamics:
+from src.mpc_template import (
+    DynamicsTemplate,
+    ControllerTemplate,
+    ConstraintRule,
+    CostRule,
+)
+
+
+class FullMPCDynamics(DynamicsTemplate):
     """Linearized model with state [pos, q_xyz, vel, pqr]."""
 
     def __init__(
@@ -25,6 +30,9 @@ class MPCDynamics:
         dt: float = 0.01,
         dtype=np.float64,
     ) -> None:
+        """
+        Building block matrices
+        """
         z33 = np.zeros((3, 3), dtype=dtype)
         z31 = np.zeros((3, 1), dtype=dtype)
         i33 = np.eye(3, dtype=dtype)
@@ -41,7 +49,10 @@ class MPCDynamics:
             dtype=dtype,
         )
 
-        # Continuous state order: [position, q_xyz, velocity, pqr].
+        """
+        Continuous state matrices
+        """
+        # position, q_xyz, velocity, pqr.
         self.A_c = np.block(
             [
                 [z33, z33, i33, z33],
@@ -51,7 +62,7 @@ class MPCDynamics:
             ]
         )
 
-        # Input order: [delta_thrust, roll, pitch, yaw].
+        # delta_thrust, roll, pitch, yaw
         self.B_c = np.block(
             [
                 [z31, z33],
@@ -62,14 +73,29 @@ class MPCDynamics:
         )
 
         self.dt = dt
-        self.A_d = np.eye(12, dtype=dtype) + dt * self.A_c
-        self.B_d = dt * self.B_c
+        self.u_scale = np.array([mass * g, 3e-3, 3e-3, 1e-3], dtype=dtype)
+
+        """
+        Discretize the state matrices
+        """
+        self.A_d, self.B_d = self.discretize()
 
     def next_x(self, x, u):
         return self.A_d @ x + self.B_d @ u
 
+    def discretize(self):
+        """Exact zero-order-hold discretisation of x' = A x + B (u_scale * u_tilde)."""
+        n, m = self.B_c.shape
+        E = expm(
+            np.block(
+                [[self.A_c, self.B_c @ np.diag(self.u_scale)], [np.zeros((m, n + m))]]
+            )
+            * self.dt
+        )
+        return E[:n, :n], E[:n, n:]  # Ad, Bd (acting on the scaled input)
 
-class MPCController(BaseControl):
+
+class FullMPCController(BaseControl, ControllerTemplate):
     """MPC controller returning four motor RPMs for one drone."""
 
     def __init__(
@@ -92,6 +118,10 @@ class MPCController(BaseControl):
                 "pass the limits from the aviary."
             )
 
+        """
+        Drone Properties
+        """
+
         arm = self._getURDFParameter("arm")
         assert arm is not None
         Ixx = self._getURDFParameter("ixx")
@@ -106,8 +136,10 @@ class MPCController(BaseControl):
         self.MIN_RPM = float(min_rpm)
         self.MAX_RPM = float(max_rpm)
         self.HOVER_RPM = float(hover_rpm)
-        self.horizon = int(horizon)
-        self.dt = float(dt)
+
+        """
+        Drone Mixer Matrices
+        """
 
         assert self.KF is not None and self.KM is not None
 
@@ -129,22 +161,6 @@ class MPCController(BaseControl):
                     ],
                 ]
             )
-        elif self.DRONE_MODEL == DroneModel.CF2P:
-
-            # Rows map motor forces to [total thrust, roll_x, pitch_y, yaw_z].
-            self.WRENCH_FROM_MOTOR_FORCE = np.array(
-                [
-                    [1.0, 1.0, 1.0, 1.0],
-                    [0.0, arm, 0.0, -arm],
-                    [-arm, 0.0, arm, 0.0],
-                    [
-                        -yaw_force_ratio,
-                        yaw_force_ratio,
-                        -yaw_force_ratio,
-                        yaw_force_ratio,
-                    ],
-                ]
-            )
         else:
             raise ValueError(f"Unsupported drone model: {self.DRONE_MODEL}")
 
@@ -153,7 +169,10 @@ class MPCController(BaseControl):
         self.MIN_MOTOR_FORCE = self.KF * self.MIN_RPM**2
         self.MAX_MOTOR_FORCE = self.KF * self.MAX_RPM**2
 
-        self.dynamics = MPCDynamics(
+        """
+        Drone Dynamics
+        """
+        self.dynamics = FullMPCDynamics(
             Ixx=Ixx,
             Iyy=Iyy,
             Izz=Izz,
@@ -162,16 +181,33 @@ class MPCController(BaseControl):
             dt=dt,
         )
 
+        """
+        Controller Properties
+        """
+
+        self.horizon = int(horizon)
+        self.dt = float(dt)
+
+        """
+        Controller Variables/Parameters
+        """
+
         # [position, q_xyz, velocity, pqr].
         self._x = cp.Variable((12, self.horizon + 1))
         # [delta_thrust, roll_torque, pitch_torque, yaw_torque]
         self._u = cp.Variable((4, self.horizon))
+        # Initial state
+        self.x0 = cp.Parameter(12)
+        # Target State (position)
+        self.xtarget = cp.Parameter(3)
 
-        self._constraint_rules: list[tuple[ConstraintRule, list[int]]] = []
-        self._cost_rules: list[tuple[CostRule, list[int]]] = []
-        # New: soft constraints and their slack variables.
-        self._slacks: dict[str, cp.Variable] = {}
+        """
+        Copy the template stuff
+        """
 
+        ControllerTemplate.__init__(self)
+
+        # Last API thing
         self.reset()
 
     def reset(self):
@@ -181,63 +217,56 @@ class MPCController(BaseControl):
         self,
         control_timestep,
         state,
-        target_pos,
+        target_pos: np.ndarray,
         target_rpy=np.zeros(3),
         target_vel=np.zeros(3),
         target_rpy_rates=np.zeros(3),
     ):
-        return self.computeControl(
-            control_timestep,
-            *self._unpack_state(state),
-            target_pos,
-            target_rpy,
-            target_vel,
-            target_rpy_rates,
+
+        # Unpack the state coming from the API
+        cur_pos, cur_quat, cur_vel, cur_ang_vel = self._unpack_state(state)
+
+        # Set the variable
+        self.x0.value = np.concatenate(
+            [
+                np.asarray(cur_pos, dtype=float).reshape(3),
+                np.asarray(cur_quat, dtype=float).reshape(3),
+                np.asarray(cur_vel, dtype=float).reshape(3),
+                np.asarray(cur_ang_vel, dtype=float).reshape(3),
+            ]
         )
 
-    def computeControl(
+        # Set the target
+        self.xtarget.value = target_pos
+
+        return self.stepMPC(
+            control_timestep,
+        )
+
+    def stepMPC(
         self,
         control_timestep,
-        cur_pos,
-        cur_quat,
-        cur_vel,
-        cur_ang_vel,
-        target_pos,
-        target_rpy=np.zeros(3),
-        target_vel=np.zeros(3),
-        target_rpy_rates=np.zeros(3),
     ):
-        if not np.isclose(control_timestep, self.dt):
-            raise ValueError(
-                f"Controller dt ({self.dt}) does not match control_timestep "
-                f"({control_timestep})"
-            )
 
-        self.cost: cp.Expression = cp.Constant(0.0)
-        self.constraints: list[cp.Constraint] = []
+        if self.problem is None:
 
-        self._add_core_constraints(cur_pos, cur_quat, cur_vel, cur_ang_vel)
-        self._apply_rules()
+            self._apply_rules()
 
-        problem = cp.Problem(cp.Minimize(self.cost), self.constraints)
-        self.problem = problem
-        problem.solve(
+            self.problem = cp.Problem(cp.Minimize(self.cost), self.constraints)
+
+        self.problem.solve(
             solver=cp.OSQP,
-            max_iter=100000,
-            eps_abs=1e-3,
-            eps_rel=1e-3,
-            polish=True,
             warm_start=True,
         )
-        if problem.status not in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE):
-            raise RuntimeError(f"MPC solve failed: {problem.status}")
+        if self.problem.status not in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE):
+            raise RuntimeError(f"MPC solve failed: {self.problem.status}")
         if self.u[:, 0].value is None:
             raise RuntimeError("MPC solver returned no control solution")
 
         if self.x.value is None:
             raise RuntimeError("MPC solver returned no state prediction")
 
-        # Shape: (3, horizon + 1), columns are predicted positions.
+        # Shape: (3, horizon + 1)
         self.predicted_positions = np.array(self.x.value[0:3, :], copy=True)
 
         return self._preprocessAction(self.u[:, 0].value)
@@ -246,7 +275,9 @@ class MPCController(BaseControl):
         """Allocate [delta thrust, roll, pitch, yaw] and convert to RPM."""
         action = np.asarray(action, dtype=float).reshape(4)
 
-        motor_force_delta = self.MOTOR_FORCE_FROM_WRENCH @ action
+        motor_force_delta = self.MOTOR_FORCE_FROM_WRENCH @ (
+            action * self.dynamics.u_scale
+        )
         motor_forces = self.HOVER_FORCE_PER_MOTOR + motor_force_delta
         motor_forces = np.clip(
             motor_forces,
@@ -256,39 +287,16 @@ class MPCController(BaseControl):
         return np.sqrt(motor_forces / self.KF)
 
     # Core constraints that every scenario relies on
-    def _add_core_constraints(self, cur_pos, cur_quat, cur_vel, cur_ang_vel):
-        x0 = np.concatenate(
-            [
-                np.asarray(cur_pos, dtype=float).reshape(3),
-                np.asarray(cur_quat, dtype=float).reshape(3),
-                np.asarray(cur_vel, dtype=float).reshape(3),
-                np.asarray(cur_ang_vel, dtype=float).reshape(3),
-            ]
-        )
-        self.constraints.append(self._x[:, 0] == x0)
-
-        for k in range(self.horizon):
-            self.constraints.append(
-                self._x[:, k + 1] == self.dynamics.next_x(self._x[:, k], self._u[:, k])
-            )
-            motor_forces = (
-                self.HOVER_FORCE_PER_MOTOR
-                + self.MOTOR_FORCE_FROM_WRENCH @ self._u[:, k]
-            )
-            self.constraints += [
-                motor_forces >= self.MIN_MOTOR_FORCE,
-                motor_forces <= self.MAX_MOTOR_FORCE,
-            ]
+    def _add_core_constraints(self):
+        apply_core_rules(self)
 
     def _unpack_state(self, state):
-        # BaseAviary state: pos[0:3], quaternion[3:7], rpy[7:10],
-        # velocity[10:13], angular velocity[13:16], motor RPM[16:20].
+        """
+        BaseAviary state: pos[0:3], quaternion[3:7] (x, y, z, w), rpy[7:10],
+        velocity[10:13], angular velocity[13:16], motor RPM[16:20].
+        Model quaternion slot is the vector part q_xyz, i.e., state[3:6].
+        """
         return state[0:3], state[3:6], state[10:13], state[13:16]
-
-    def _required_kwarg(self, kwargs, name):
-        if name not in kwargs or kwargs[name] is None:
-            raise ValueError(f"Missing required keyword argument: {name}")
-        return kwargs[name]
 
     # Properties to protect important variables from being manually changed
     @property
@@ -311,46 +319,3 @@ class MPCController(BaseControl):
 
     def ang_vel(self, k: int) -> cp.Expression:
         return self._x[9:12, k]
-
-    # Functions for adding constraints and costs
-    def add_constraint(self, rule: ConstraintRule, steps: Iterable[int]) -> None:
-        steps = list(steps)
-        self._check_steps(steps, max_k=self.horizon)
-        self._constraint_rules.append((rule, steps))
-
-    def add_cost(self, rule: CostRule, steps: Iterable[int]) -> None:
-        steps = list(steps)
-        self._check_steps(steps, max_k=self.horizon)
-        self._cost_rules.append((rule, steps))
-
-    def add_slack(self, name: str, size: int) -> None:
-        """Create a nonnegative slack block with one column per step (0..horizon)."""
-        if name in self._slacks:
-            raise ValueError(f"slack '{name}' already exists")
-        self._slacks[name] = cp.Variable((size, self.horizon + 1), nonneg=True)
-
-    def slack(self, name: str, k: int) -> cp.Expression:
-        """Return the slack vector for step k."""
-        return self._slacks[name][:, k]
-
-    # Helper functions
-    def _check_steps(self, steps: list[int], max_k: int) -> None:
-        for k in steps:
-            if not 0 <= k <= max_k:
-                raise ValueError(f"step {k} is outside 0..{max_k}")
-
-    def _apply_rules(self) -> None:
-        for rule, steps in self._constraint_rules:
-            for k in steps:
-                result = rule(self, k)
-                items = [result] if isinstance(result, cp.Constraint) else list(result)
-                for c in items:
-                    if not c.variables():
-                        raise ValueError(
-                            f"constraint at step {k} has no decision variables"
-                        )
-                    self.constraints.append(c)
-
-        for rule, steps in self._cost_rules:
-            for k in steps:
-                self.cost = self.cost + rule(self, k)

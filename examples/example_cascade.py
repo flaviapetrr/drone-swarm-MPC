@@ -16,8 +16,8 @@ from gym_pybullet_drones.utils.utils import sync
 from gym_pybullet_drones.utils.Logger import Logger
 
 from src.DRONE.drone_model import OurModel
-from src.MPC.cascade_controller import CascadeController
-from src.MPC.mpc_controller_soft import MPCController as SoftMPCController
+from src.MPC.CASCADE.controller import CascadeController
+
 
 # IGNORE - Draws points for the future predicitions from MPC
 def draw_prediction_points(client_id, positions, debug_item_ids):
@@ -90,7 +90,7 @@ cascade_logger = Logger(
 cascade_errors, cascade_solve_times = [], []
 
 # Rules
-apply_basic_target(cascade_mpc, TARGET_POS, CASCADE_HORIZON)
+apply_basic_target(cascade_mpc)
 
 # Run the simulation
 
@@ -108,10 +108,8 @@ try:
     for i in range(DURATION_SEC * CONTROL_FREQ_HZ):
         t = i / CONTROL_FREQ_HZ
 
-        (casc_action[0, :], _, _), casc_solve_time = (
-            cascade_mpc.computeControlFromState(
-                cascade_env.CTRL_TIMESTEP, casc_obs[0], i
-            )
+        casc_action[0, :], _, _ = cascade_mpc.computeControlFromState(
+            cascade_env.CTRL_TIMESTEP, casc_obs[0], i, target_pos=TARGET_POS
         )
 
         # draw the predicted positions
@@ -121,9 +119,9 @@ try:
             prediction_line_ids,
         )
 
-        # cascade runs MPC only every Nth step; solve_time == 0.0 on PID-only steps
-        if casc_solve_time > 0.0:
-            cascade_solve_times.append(cascade_mpc._problem.solver_stats.solve_time)
+        # Cascade runs MPC only every Nth step; collect solver stats on those steps.
+        if i % cascade_mpc._pid_steps_per_mpc == 0:
+            cascade_solve_times.append(cascade_mpc.problem.solver_stats.solve_time)
             n_casc_mpc += 1
 
         casc_obs, _, casc_terminated, casc_truncated, _ = cascade_env.step(casc_action)
