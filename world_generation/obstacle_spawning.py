@@ -72,6 +72,31 @@ def draw_clearings(client, world):
                            physicsClientId=client)
 
 
+def spawn_world(world, client, draw=True):
+    """Spawn a whole world into an existing PyBullet simulation and return the World.
+
+    world: an int seed (random corridor world, same seed -> same world) or a World.
+    client: the PyBullet client id, e.g. env.CLIENT of any gym-pybullet-drones env.
+    draw: also draw the clearings and via point labels (debug lines, visible in the GUI).
+
+    The returned World gives what the rest of the code needs: world.drone_starts (drone
+    start positions), world.via_points(), world.legs(), world.inflation, ...
+
+    BaseAviary.reset() wipes the simulation, so call this again after every reset: the
+    simplest place is the env's _addObstacles() (see ObstacleAviary below), e.g.
+
+        def _addObstacles(self):
+            spawn_world(SEED, self.CLIENT)
+    """
+    if not isinstance(world, World):
+        world = generate_corridor_world(int(world))
+    for obstacle in world.obstacles:
+        spawn_obstacle(client, obstacle, OBSTACLE_COLOR)
+    if draw:
+        draw_clearings(client, world)
+    return world
+
+
 class ObstacleAviary(CtrlAviary):
     """CtrlAviary whose obstacles and drone start positions come from a World.
 
@@ -89,10 +114,7 @@ class ObstacleAviary(CtrlAviary):
 
     def _addObstacles(self):
         """Called by the parent at every reset (obstacles=True)."""
-        for obstacle in self.world.obstacles:
-            spawn_obstacle(self.CLIENT, obstacle, OBSTACLE_COLOR)
-        if self.GUI:
-            draw_clearings(self.CLIENT, self.world)
+        spawn_world(self.world, self.CLIENT, draw=self.GUI)
 
 
 def load_world(args):
