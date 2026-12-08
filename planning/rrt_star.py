@@ -1,4 +1,4 @@
-﻿"""2D RRT* (Leonardo's planner) running on a generated World.
+"""2D RRT* (Leonardo's planner) running on a generated World.
 
 The corridor worlds are 2.5D (every wall is full height), so planning in the xy plane at a
 fixed altitude z is enough. Collision checks use the World geometry: a point is free if a
@@ -169,13 +169,43 @@ class RRTStar:
         ax.plot(self.goal.x, self.goal.y, 'ro')
         return ax
 
-def plan_leg(world, a, b, step_size=0.6, max_iter=6000, retries=2):
+def shortcut_path(world, xy, z, margin=0.0):
+    """Greedy line-of-sight shortcut of a 2D path (k, 2) flown at altitude z.
+
+    From the current point, jump to the farthest later point that is reachable with a
+    straight segment, then repeat from there. Segments are checked with the inflation
+    increased by `margin`. A positive margin leaves clearance for later smoothing, but
+    the raw RRT* path often runs closer than that to the obstacles, and then few
+    shortcuts pass (seed 0, leg 3: 10 points left with margin 0, 21 with margin 0.15),
+    hence the default 0. If no shortcut is free with the margin, the original next point
+    is kept (that segment is already free with the plain inflation), so the result is
+    always a valid path. The first and last points are kept.
+    """
+    obstacles = world.obstacle_set()
+    inflation = world.inflation + margin
+
+    def free(p, q):
+        return is_segment_free(obstacles, world.bounds, inflation, [p[0], p[1], z], [q[0], q[1], z])
+
+    out = [xy[0]]
+    i, n = 0, len(xy)
+    while i < n - 1:
+        j = n - 1
+        while j > i + 1 and not free(xy[i], xy[j]):
+            j -= 1
+        out.append(xy[j])
+        i = j
+    return np.array(out)
+
+
+def plan_leg(world, a, b, step_size=0.6, max_iter=6000, retries=2, shortcut_margin=0.0):
     """RRT* from via point a to via point b, both (3,) arrays.
 
     Plans in the xy plane at z = a[2] (walls are full height, so the altitude does not
-    change what is free), then gives each path point an altitude interpolated linearly in
-    arc length from a[2] to b[2]. If no path is found, max_iter is doubled and the leg is
-    planned again, up to `retries` times.
+    change what is free), shortens the path with shortcut_path (skipped if
+    shortcut_margin is None), then gives each path point an altitude interpolated linearly
+    in arc length from a[2] to b[2]. If no path is found, max_iter is doubled and the leg
+    is planned again, up to `retries` times.
 
     Returns (path, planner): path is a (k, 3) array from a to b, planner the successful
     RRTStar (for plotting its tree). Raises RuntimeError if every attempt fails.
@@ -193,12 +223,15 @@ def plan_leg(world, a, b, step_size=0.6, max_iter=6000, retries=2):
                            f"(last attempt with {iters // 2} iterations)")
 
     xy = np.asarray(xy)
+    if shortcut_margin is not None:
+        xy = shortcut_path(world, xy, a[2], shortcut_margin)
     s = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(xy, axis=0), axis=1))])
     z = a[2] + (b[2] - a[2]) * s / s[-1]
     return np.column_stack([xy, z]), planner
 
 
-def plan_route(world, step_size=0.6, max_iter=6000, retries=2, verbose=False):
+def plan_route(world, step_size=0.6, max_iter=6000, retries=2, shortcut_margin=0.0,
+               verbose=False):
     """Full route start -> w1 -> ... -> goal, one RRT* per leg (see plan_leg).
 
     Returns (route, legs): route is the (N, 3) concatenation of the legs with the shared
@@ -209,7 +242,7 @@ def plan_route(world, step_size=0.6, max_iter=6000, retries=2, verbose=False):
     legs = []
     for i, (a, b) in enumerate(world.legs()):
         t0 = time.perf_counter()
-        path, planner = plan_leg(world, a, b, step_size, max_iter, retries)
+        path, planner = plan_leg(world, a, b, step_size, max_iter, retries, shortcut_margin)
         legs.append((path, planner))
         if verbose:
             print(f"leg {i}: {len(planner.node_list)} nodes, {len(path)} points, "
@@ -230,7 +263,12 @@ def plot_route(world, route, legs=None, show_trees=False):
             for n in planner.node_list:
                 if n.parent:
                     ax_top.plot([n.x, n.parent.x], [n.y, n.parent.y], '-b', linewidth=0.2)
-    ax_top.plot(route[:, 0], route[:, 1], '-g', linewidth=2, label="RRT* route")
+    if legs:
+        for k, (_, planner) in enumerate(legs):
+            raw = np.asarray(planner.path)
+            ax_top.plot(raw[:, 0], raw[:, 1], '--', color="tab:purple", linewidth=1,
+                        label="raw RRT*" if k == 0 else None)
+    ax_top.plot(route[:, 0], route[:, 1], '-g', linewidth=2, label="route")
     ax_top.legend(loc="upper right")
 
     s = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(route, axis=0), axis=1))])
