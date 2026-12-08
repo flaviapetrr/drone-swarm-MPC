@@ -42,6 +42,10 @@ class RRTStar:
         self.search_radius = 1.0
         self.z = z
         self.node_list = [self.start]
+        # node coordinates kept in a preallocated array (row i = node_list[i]) so that
+        # nearest/neighbor queries are one vectorized numpy call instead of a Python loop
+        self.coords = np.empty((max_iter + 1, 2))
+        self.coords[0] = (self.start.x, self.start.y)
         self.path = None
 
     def plan(self):
@@ -55,6 +59,7 @@ class RRTStar:
 
             neighbors = self.find_neighbors(new_node)
             new_node = self.choose_parent(neighbors, nearest_node, new_node)
+            self.coords[len(self.node_list)] = (new_node.x, new_node.y)
             self.node_list.append(new_node)
             self.rewire(new_node, neighbors)
 
@@ -103,16 +108,21 @@ class RRTStar:
 
     def find_neighbors(self, new_node):
         """Find nearby nodes within the search radius."""
-        return [node for node in self.node_list
-                if np.linalg.norm([node.x - new_node.x, node.y - new_node.y]) < self.search_radius]
+        d2 = self.sq_dists_to(new_node)
+        return [self.node_list[i] for i in np.flatnonzero(d2 < self.search_radius ** 2)]
+
+    def sq_dists_to(self, node):
+        """Squared distances from every tree node to node (array aligned with node_list)."""
+        diff = self.coords[:len(self.node_list)] - (node.x, node.y)
+        return np.einsum("ij,ij->i", diff, diff)
 
     def choose_parent(self, neighbors, nearest_node, new_node):
         """Choose the best parent for the new node based on cost."""
-        min_cost = nearest_node.cost + np.linalg.norm([new_node.x - nearest_node.x, new_node.y - nearest_node.y])
+        min_cost = nearest_node.cost + self.dist(nearest_node, new_node)
         best_node = nearest_node
 
         for neighbor in neighbors:
-            cost = neighbor.cost + np.linalg.norm([new_node.x - neighbor.x, new_node.y - neighbor.y])
+            cost = neighbor.cost + self.dist(neighbor, new_node)
             if cost < min_cost and self.edge_free(neighbor, new_node):
                 best_node = neighbor
                 min_cost = cost
@@ -124,7 +134,7 @@ class RRTStar:
     def rewire(self, new_node, neighbors):
         """Rewire the tree by checking if any neighbor should adopt the new node as a parent."""
         for neighbor in neighbors:
-            cost = new_node.cost + np.linalg.norm([neighbor.x - new_node.x, neighbor.y - new_node.y])
+            cost = new_node.cost + self.dist(new_node, neighbor)
             if cost < neighbor.cost and self.edge_free(new_node, neighbor):
                 neighbor.parent = new_node
                 neighbor.cost = cost
@@ -132,7 +142,7 @@ class RRTStar:
 
     def reached_goal(self, node):
         """Check if the goal has been reached."""
-        return np.linalg.norm([node.x - self.goal.x, node.y - self.goal.y]) < self.goal_region_radius
+        return self.dist(node, self.goal) < self.goal_region_radius
 
     def generate_final_path(self, goal_node):
         """Generate the final path from the start to the goal."""
@@ -145,9 +155,7 @@ class RRTStar:
 
     def get_nearest_node(self, node_list, rand_node):
         """Find the nearest node in the tree to the random node."""
-        distances = [np.linalg.norm([node.x - rand_node.x, node.y - rand_node.y]) for node in node_list]
-        nearest_node = node_list[np.argmin(distances)]
-        return nearest_node
+        return node_list[np.argmin(self.sq_dists_to(rand_node))]
 
     def plot(self, ax=None):
         from world_generation.plot_world import plot_topdown
