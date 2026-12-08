@@ -169,6 +169,81 @@ class RRTStar:
         ax.plot(self.goal.x, self.goal.y, 'ro')
         return ax
 
+def plan_leg(world, a, b, step_size=0.6, max_iter=6000, retries=2):
+    """RRT* from via point a to via point b, both (3,) arrays.
+
+    Plans in the xy plane at z = a[2] (walls are full height, so the altitude does not
+    change what is free), then gives each path point an altitude interpolated linearly in
+    arc length from a[2] to b[2]. If no path is found, max_iter is doubled and the leg is
+    planned again, up to `retries` times.
+
+    Returns (path, planner): path is a (k, 3) array from a to b, planner the successful
+    RRTStar (for plotting its tree). Raises RuntimeError if every attempt fails.
+    """
+    iters = max_iter
+    for _ in range(retries + 1):
+        planner = RRTStar(start=a[:2], goal=b[:2], world=world, z=a[2],
+                          step_size=step_size, max_iter=iters)
+        xy = planner.plan()
+        if xy is not None:
+            break
+        iters *= 2
+    else:
+        raise RuntimeError(f"RRT* found no path from {a} to {b} "
+                           f"(last attempt with {iters // 2} iterations)")
+
+    xy = np.asarray(xy)
+    s = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(xy, axis=0), axis=1))])
+    z = a[2] + (b[2] - a[2]) * s / s[-1]
+    return np.column_stack([xy, z]), planner
+
+
+def plan_route(world, step_size=0.6, max_iter=6000, retries=2, verbose=False):
+    """Full route start -> w1 -> ... -> goal, one RRT* per leg (see plan_leg).
+
+    Returns (route, legs): route is the (N, 3) concatenation of the legs with the shared
+    via points not repeated, legs the list of (path, planner) of each leg.
+    """
+    import time
+
+    legs = []
+    for i, (a, b) in enumerate(world.legs()):
+        t0 = time.perf_counter()
+        path, planner = plan_leg(world, a, b, step_size, max_iter, retries)
+        legs.append((path, planner))
+        if verbose:
+            print(f"leg {i}: {len(planner.node_list)} nodes, {len(path)} points, "
+                  f"{time.perf_counter() - t0:.1f} s")
+    route = np.vstack([legs[0][0]] + [path[1:] for path, _ in legs[1:]])
+    return route, legs
+
+
+def plot_route(world, route, legs=None, show_trees=False):
+    """Top view of the route (optionally with each leg's RRT* tree) and its z profile."""
+    from world_generation.plot_world import plot_topdown
+
+    fig, (ax_top, ax_z) = plt.subplots(2, 1, figsize=(12, 10),
+                                       gridspec_kw={"height_ratios": [3, 1]})
+    plot_topdown(world, ax=ax_top)
+    if show_trees and legs:
+        for _, planner in legs:
+            for n in planner.node_list:
+                if n.parent:
+                    ax_top.plot([n.x, n.parent.x], [n.y, n.parent.y], '-b', linewidth=0.2)
+    ax_top.plot(route[:, 0], route[:, 1], '-g', linewidth=2, label="RRT* route")
+    ax_top.legend(loc="upper right")
+
+    s = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(route, axis=0), axis=1))])
+    ax_z.plot(s, route[:, 2], '-g')
+    via = world.via_points()
+    s_via = [s[np.argmin(np.linalg.norm(route - p, axis=1))] for p in via]
+    ax_z.plot(s_via, via[:, 2], 'ko')
+    ax_z.set_xlabel("arc length [m]")
+    ax_z.set_ylabel("z [m]")
+    ax_z.grid(True)
+    return fig
+
+
 # Main execution
 if __name__ == "__main__":
     import time
@@ -177,20 +252,29 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--seed", type=int, default=0, help="world seed")
-    parser.add_argument("--leg", type=int, default=0, help="leg index (0 = start -> w1)")
+    parser.add_argument("--leg", type=int, default=None,
+                        help="plan only this leg (0 = start -> w1); default: full route")
     parser.add_argument("--iters", type=int, default=6000)
+    parser.add_argument("--trees", action="store_true", help="draw the RRT* trees")
     parser.add_argument("--out", default=None, help="save the plot here instead of showing it")
     args = parser.parse_args()
 
     random.seed(0)
     world = generate_corridor_world(args.seed)
-    a, b = world.legs()[args.leg]
-    planner = RRTStar(start=a[:2], goal=b[:2], world=world, z=a[2], max_iter=args.iters)
-    t0 = time.perf_counter()
-    path = planner.plan()
-    print(f"leg {args.leg}: {len(planner.node_list)} nodes, "
-          f"{'path found' if path else 'NO path'}, {time.perf_counter() - t0:.1f} s")
-    planner.plot()
+    if args.leg is None:
+        t0 = time.perf_counter()
+        route, legs = plan_route(world, max_iter=args.iters, verbose=True)
+        length = np.linalg.norm(np.diff(route, axis=0), axis=1).sum()
+        print(f"route: {len(route)} points, {length:.1f} m, {time.perf_counter() - t0:.1f} s")
+        plot_route(world, route, legs, show_trees=args.trees)
+    else:
+        a, b = world.legs()[args.leg]
+        planner = RRTStar(start=a[:2], goal=b[:2], world=world, z=a[2], max_iter=args.iters)
+        t0 = time.perf_counter()
+        path = planner.plan()
+        print(f"leg {args.leg}: {len(planner.node_list)} nodes, "
+              f"{'path found' if path else 'NO path'}, {time.perf_counter() - t0:.1f} s")
+        planner.plot()
     if args.out:
         plt.savefig(args.out, dpi=150, bbox_inches="tight")
     else:
