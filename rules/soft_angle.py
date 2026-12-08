@@ -62,6 +62,6 @@ def apply(ctrl: "ControllerTemplate") -> None:
         steps=range(0, ctrl.horizon),
     )
 
-    ctrl.add_cost(quat_cost, steps=range(0, ctrl.horizon))
-
-    ctrl.add_cost(ang_vel_cost, steps=range(0, ctrl.horizon))
+    # ctrl.add_cost(quat_cost, steps=range(0, ctrl.horizon))
+    #
+    # ctrl.add_cost(ang_vel_cost, steps=range(0, ctrl.horizon))
