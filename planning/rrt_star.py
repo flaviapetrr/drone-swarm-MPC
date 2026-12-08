@@ -13,6 +13,7 @@ import random
 
 import matplotlib.pyplot as plt
 import numpy as np
+from matplotlib.patches import Ellipse
 
 from world_generation.geometry import is_point_free, is_segment_free
 
@@ -27,7 +28,7 @@ class Node:
 
 # RRT* algorithm
 class RRTStar:
-    def __init__(self, start, goal, world, z, step_size=0.6, max_iter=6000):
+    def __init__(self, start, goal, world, z, step_size=0.6, max_iter=6000, informed=False):
         self.start = Node(start[0], start[1])
         self.goal = Node(goal[0], goal[1])
         self.world = world
@@ -48,10 +49,23 @@ class RRTStar:
         self.coords[0] = (self.start.x, self.start.y)
         self.path = None
 
+        ##RRT* informed sampling parameters
+        self.informed = informed #switch informed on/off
+        self.solutions = []
+        self.c_min = self.dist(self.start, self.goal)
+        self.centre = ((self.start.x + self.goal.x) / 2, (self.start.y + self.goal.y) / 2)
+        theta = math.atan2(self.goal.y - self.start.y, self.goal.x - self.start.x)
+        self.cos_t, self.sin_t = math.cos(theta), math.sin(theta)
+
     def plan(self):
         for _ in range(self.max_iter):
             rand_node = self.get_random_node()
             nearest_node = self.get_nearest_node(self.node_list, rand_node)
+            # a sample on an existing node (the goal, once reached) would only add a
+            # zero-length duplicate: ~40% of the tree, in chains deep enough to overflow
+            # the recursion in propagate_cost
+            if self.dist(nearest_node, rand_node) < 1e-9:
+                continue
             new_node = self.steer(nearest_node, rand_node)
 
             if not self.edge_free(nearest_node, new_node):
@@ -63,6 +77,9 @@ class RRTStar:
             self.node_list.append(new_node)
             self.rewire(new_node, neighbors)
 
+            if self.reached_goal(new_node) and self.edge_free(new_node, self.goal):
+                self.solutions.append(new_node)
+
         candidates = [n for n in self.node_list
                     if self.reached_goal(n) and self.edge_free(n, self.goal)]
         if not candidates:
@@ -72,18 +89,25 @@ class RRTStar:
         return self.path
 
     def propagate_cost(self, parent):
-        for node in self.node_list:
-            if node.parent is parent:
-                node.cost = parent.cost + self.dist(parent, node)
-                self.propagate_cost(node)
+        # iterative (explicit stack): with informed sampling the tree can get deeper than
+        # Python's recursion limit (seed 2, leg 4: straight leg, ellipse collapses to a
+        # segment, branch 1044 nodes deep)
+        stack = [parent]
+        while stack:
+            p = stack.pop()
+            for node in self.node_list:
+                if node.parent is p:
+                    node.cost = p.cost + self.dist(p, node)
+                    stack.append(node)
 
     def get_random_node(self):
-        """Generate a random node in the map."""
-        if random.random() > 0.2:
-            rand_node = Node(random.uniform(*self.x_range), random.uniform(*self.y_range))
-        else:
-            rand_node = Node(self.goal.x, self.goal.y)
-        return rand_node
+        """Generate a random node in the map (in the informed ellipse once a path exists)."""
+        if random.random() <= 0.2:
+            return Node(self.goal.x, self.goal.y)
+        c_best = self.best_cost()
+        if self.informed and c_best < math.inf: #sample with informed RRT*
+            return self.sample_informed(c_best)
+        return Node(random.uniform(*self.x_range), random.uniform(*self.y_range))
 
     def dist(self, a, b):
         return math.hypot(a.x - b.x, a.y - b.y)
@@ -157,6 +181,25 @@ class RRTStar:
         """Find the nearest node in the tree to the random node."""
         return node_list[np.argmin(self.sq_dists_to(rand_node))]
 
+    def best_cost(self):
+        if not self.solutions: #if no path reached the goal
+            return math.inf #cost is infinite
+        return min(n.cost + self.dist(n, self.goal) for n in self.solutions) #same quantity as in plan (length of full path for one solution node)
+
+    def sample_informed(self, c_best):
+        a = c_best / 2.0 #half the long axis of the ellipse of informed RRT*
+        b = math.sqrt(max(c_best ** 2 - self.c_min ** 2, 0.0)) / 2.0 #half the short axis of the ellipse of informed RRT*
+        while True:
+            r = math.sqrt(random.random())
+            phi = random.uniform(0.0, 2.0 * math.pi)
+            ex = a * r * math.cos(phi)
+            ey = b * r * math.sin(phi)
+            x = self.centre[0] + self.cos_t * ex - self.sin_t * ey
+            y = self.centre[1] + self.sin_t * ex + self.cos_t * ey
+            if (self.x_range[0] <= x <= self.x_range[1]
+                    and self.y_range[0] <= y <= self.y_range[1]):
+                return Node(x, y)
+
     def plot(self, ax=None):
         from world_generation.plot_world import plot_topdown
         ax = plot_topdown(self.world, ax=ax)
@@ -165,6 +208,13 @@ class RRTStar:
                 ax.plot([n.x, n.parent.x], [n.y, n.parent.y], '-b', linewidth=0.3)
         if self.path:
             ax.plot([p[0] for p in self.path], [p[1] for p in self.path], '-g', linewidth=2)
+        c_best = self.best_cost()
+        if c_best < math.inf:
+            b = math.sqrt(max(c_best ** 2 - self.c_min ** 2, 0.0))
+            angle = math.degrees(math.atan2(self.goal.y - self.start.y,
+                                            self.goal.x - self.start.x))
+            ax.add_patch(Ellipse(self.centre, width=c_best, height=b, angle=angle,
+                                 fill=False, linestyle='--', color='gray', linewidth=1.5))
         ax.plot(self.start.x, self.start.y, 'bo')
         ax.plot(self.goal.x, self.goal.y, 'ro')
         return ax
@@ -198,7 +248,8 @@ def shortcut_path(world, xy, z, margin=0.0):
     return np.array(out)
 
 
-def plan_leg(world, a, b, step_size=0.6, max_iter=6000, retries=2, shortcut_margin=0.0):
+def plan_leg(world, a, b, step_size=0.6, max_iter=6000, retries=2, shortcut_margin=0.0,
+             informed=False):
     """RRT* from via point a to via point b, both (3,) arrays.
 
     Plans in the xy plane at z = a[2] (walls are full height, so the altitude does not
@@ -213,7 +264,7 @@ def plan_leg(world, a, b, step_size=0.6, max_iter=6000, retries=2, shortcut_marg
     iters = max_iter
     for _ in range(retries + 1):
         planner = RRTStar(start=a[:2], goal=b[:2], world=world, z=a[2],
-                          step_size=step_size, max_iter=iters)
+                          step_size=step_size, max_iter=iters, informed=informed)
         xy = planner.plan()
         if xy is not None:
             break
@@ -231,7 +282,7 @@ def plan_leg(world, a, b, step_size=0.6, max_iter=6000, retries=2, shortcut_marg
 
 
 def plan_route(world, step_size=0.6, max_iter=6000, retries=2, shortcut_margin=0.0,
-               verbose=False):
+               informed=False, verbose=False):
     """Full route start -> w1 -> ... -> goal, one RRT* per leg (see plan_leg).
 
     Returns (route, legs): route is the (N, 3) concatenation of the legs with the shared
@@ -242,7 +293,8 @@ def plan_route(world, step_size=0.6, max_iter=6000, retries=2, shortcut_margin=0
     legs = []
     for i, (a, b) in enumerate(world.legs()):
         t0 = time.perf_counter()
-        path, planner = plan_leg(world, a, b, step_size, max_iter, retries, shortcut_margin)
+        path, planner = plan_leg(world, a, b, step_size, max_iter, retries, shortcut_margin,
+                                 informed)
         legs.append((path, planner))
         if verbose:
             print(f"leg {i}: {len(planner.node_list)} nodes, {len(path)} points, "
@@ -294,6 +346,7 @@ if __name__ == "__main__":
                         help="plan only this leg (0 = start -> w1); default: full route")
     parser.add_argument("--iters", type=int, default=6000)
     parser.add_argument("--trees", action="store_true", help="draw the RRT* trees")
+    parser.add_argument("--informed", action="store_true", help="use informed RRT* sampling")
     parser.add_argument("--out", default=None, help="save the plot here instead of showing it")
     args = parser.parse_args()
 
@@ -301,13 +354,15 @@ if __name__ == "__main__":
     world = generate_corridor_world(args.seed)
     if args.leg is None:
         t0 = time.perf_counter()
-        route, legs = plan_route(world, max_iter=args.iters, verbose=True)
+        route, legs = plan_route(world, max_iter=args.iters, informed=args.informed,
+                                 verbose=True)
         length = np.linalg.norm(np.diff(route, axis=0), axis=1).sum()
         print(f"route: {len(route)} points, {length:.1f} m, {time.perf_counter() - t0:.1f} s")
         plot_route(world, route, legs, show_trees=args.trees)
     else:
         a, b = world.legs()[args.leg]
-        planner = RRTStar(start=a[:2], goal=b[:2], world=world, z=a[2], max_iter=args.iters)
+        planner = RRTStar(start=a[:2], goal=b[:2], world=world, z=a[2], max_iter=args.iters,
+                          informed=args.informed)
         t0 = time.perf_counter()
         path = planner.plan()
         print(f"leg {args.leg}: {len(planner.node_list)} nodes, "
