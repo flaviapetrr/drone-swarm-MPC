@@ -38,6 +38,16 @@ class Trajectory:
         self.spline = CubicSpline(self.times, self.points, axis=0, bc_type="clamped")
         self.T = float(self.times[-1])
 
+    def save(self, path):
+        """Save the spline knots (times, points) to an .npz file: enough to rebuild it exactly."""
+        np.savez(path, times=self.times, points=self.points)
+
+    @classmethod
+    def load(cls, path):
+        """Trajectory rebuilt from a file written by save()."""
+        data = np.load(path)
+        return cls(data["times"], data["points"])
+
     def _t(self, t):
         return np.clip(t, 0.0, self.T)
 
@@ -54,6 +64,12 @@ class Trajectory:
         """Times (n,) and positions, velocities, accelerations (n, 3) every dt."""
         t = np.append(np.arange(0.0, self.T, dt), self.T)
         return t, self.pos(t), self.vel(t), self.acc(t)
+
+    def sample_positions(self, dt):
+        """Position-only reference for an MPC that tracks positions: times (n,) and positions
+        (n, 3) every dt (e.g. the env control timestep), last sample at T."""
+        t = np.append(np.arange(0.0, self.T, dt), self.T)
+        return t, self.pos(t)
 
 
 def allocate_times(points, v_cruise=V_CRUISE):
@@ -146,6 +162,7 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=0, help="world seed")
     parser.add_argument("--informed", action="store_true", help="use informed RRT* sampling")
     parser.add_argument("--out", default=None, help="save the plot here instead of showing it")
+    parser.add_argument("--save", default=None, help="save the trajectory (.npz) here")
     args = parser.parse_args()
 
     random.seed(0)
@@ -155,6 +172,9 @@ if __name__ == "__main__":
     print(f"trajectory: T = {traj.T:.1f} s, {len(traj.points)} knots "
           f"(+{info['added_points']}), time scale k = {info['k']:.2f} "
           f"(peaks before scaling: |v| {info['v_peak_before']:.2f}, |a| {info['a_peak_before']:.2f})")
+    if args.save:
+        traj.save(args.save)
+        print(f"trajectory saved to {args.save}")
     plot_trajectory(world, route, traj)
     if args.out:
         plt.savefig(args.out, dpi=150, bbox_inches="tight")
