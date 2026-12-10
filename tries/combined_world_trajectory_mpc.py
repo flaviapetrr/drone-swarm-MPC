@@ -1,4 +1,7 @@
-"""Combined test: world + planned trajectory + Matteo's MPC (one drone).
+"""Combined test: world + planned trajectory + MPC (one drone).
+
+--mpc cascade (default, team choice): MPC on a double integrator + inner PID.
+--mpc full: Matteo's full (soft) MPC.
 
 The world of a seed is spawned in PyBullet, the drone starts at the trajectory start (the
 start via point, in the air) and at every control step the MPC gets one target position,
@@ -34,6 +37,7 @@ from planning.trajectory import Trajectory
 from rules.soft_angle import apply as apply_soft_angle
 from rules.world_target import apply as apply_world_target
 from src.DRONE.drone_model import OurModel
+from src.MPC.CASCADE.controller import CascadeController
 from src.MPC.FULL.controller import FullMPCController
 from world_generation.obstacle_spawning import spawn_world
 
@@ -43,7 +47,9 @@ SIMULATION_FREQ_HZ = 240
 CONTROL_FREQ_HZ = 24          # MPC rate
 MPC_DT = 1.0 / CONTROL_FREQ_HZ
 STEPS_PER_MPC = SIMULATION_FREQ_HZ // CONTROL_FREQ_HZ   # env steps per MPC solve (10)
-MPC_HORIZON = 15
+MPC_HORIZON = 15              # full MPC
+CASCADE_HORIZON = 30          # cascade MPC: 30 steps of CASCADE_DT = 3 s preview
+CASCADE_DT = 0.1              # [s] cascade MPC step (as in examples/example_cascade.py)
 END_MARGIN_SEC = 5.0          # [s] keep flying after the trajectory end (target fixed on the goal)
 REF_DRAW_DT = 0.2             # [s] spacing of the drawn reference points
 REF_COLOR = [0.0, 0.7, 0.0]   # green reference
@@ -53,7 +59,7 @@ CAM_PITCH = -35.0             # [deg] initial pitch (looking down, mouse changes
 CAM_YAW_TAU = 1.0             # [s] time constant of the camera yaw filter (larger = calmer)
 CAM_V_MIN = 0.2               # [m/s] below this reference speed the heading is not updated
 RESULTS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "results"))
-VIDEO_FILE = "combined_seed{seed}_la{lookahead}_{stamp}.mp4"   # in results/, NO spaces
+VIDEO_FILE = "combined_{mpc}_seed{seed}_la{lookahead}_{stamp}.mp4"   # in results/, NO spaces
 WINDOW_SIZE = (1280, 720)     # [px] GUI window = video size; bigger gets shrunk by Windows
 VIDEO_FPS = 30
 PYBULLET_WINDOW_TITLE = "Bullet Physics ExampleBrowser using OpenGL3+ [btgl] Release build"
@@ -182,6 +188,8 @@ if __name__ == "__main__":
                         help="trajectory file (default planning/trajectories/seed_<seed>.npz)")
     parser.add_argument("--lookahead", type=float, default=0.0,
                         help="[s] the target is traj.pos(t + lookahead)")
+    parser.add_argument("--mpc", choices=["cascade", "full"], default="cascade",
+                        help="cascade: MPC + inner PID (team choice); full: Matteo's soft MPC")
     parser.add_argument("--no-gui", action="store_true")
     parser.add_argument("--record", action="store_true",
                         help="save an MP4 of the GUI in results/ (needs the GUI and ffmpeg)")
@@ -195,7 +203,8 @@ if __name__ == "__main__":
 
     traj_path = args.traj or os.path.join("planning", "trajectories", f"seed_{args.seed}.npz")
     traj = Trajectory.load(traj_path)
-    print(f"trajectory {traj_path}: T = {traj.T:.1f} s")
+    print(f"trajectory {traj_path}: T = {traj.T:.1f} s, controller: {args.mpc} MPC, "
+          f"lookahead {args.lookahead} s")
 
     with gui_window_size(*WINDOW_SIZE):
         env = OurModel(drone_model=DRONE,
@@ -209,12 +218,16 @@ if __name__ == "__main__":
                        obstacles=False,
                        user_debug_gui=False)
 
-    mpc = FullMPCController(DRONE,
-                            horizon=MPC_HORIZON,
-                            dt=MPC_DT,   # the MPC still runs at CONTROL_FREQ_HZ
-                            min_rpm=0.0,
-                            max_rpm=env.MAX_RPM,
-                            hover_rpm=env.HOVER_RPM)
+    if args.mpc == "cascade":
+        # MPC on a double integrator every CASCADE_DT, inner DSLPID at every env step
+        mpc = CascadeController(DRONE, horizon=CASCADE_HORIZON, dt=CASCADE_DT)
+    else:
+        mpc = FullMPCController(DRONE,
+                                horizon=MPC_HORIZON,
+                                dt=MPC_DT,   # the MPC still runs at CONTROL_FREQ_HZ
+                                min_rpm=0.0,
+                                max_rpm=env.MAX_RPM,
+                                hover_rpm=env.HOVER_RPM)
 
     errors, solve_times, n_contacts = [], [], 0
     recorder = None
@@ -223,7 +236,8 @@ if __name__ == "__main__":
         # reset() wipes the simulation: spawn the world after it
         world = spawn_world(args.seed, env.CLIENT, draw=env.GUI)
         apply_world_target(mpc, world)   # position bounds from the world arena
-        apply_soft_angle(mpc)
+        if args.mpc == "full":
+            apply_soft_angle(mpc)   # needs the attitude state: the cascade MPC has none
         if env.GUI:
             draw_reference(env.CLIENT, traj)
             camera = ChaseCamera(env.CLIENT, traj, env.CTRL_TIMESTEP)
@@ -232,7 +246,7 @@ if __name__ == "__main__":
                                          cameraTargetPosition=obs[0][0:3],
                                          physicsClientId=env.CLIENT)
         if args.record:
-            video_name = VIDEO_FILE.format(seed=args.seed, lookahead=args.lookahead,
+            video_name = VIDEO_FILE.format(mpc=args.mpc, seed=args.seed, lookahead=args.lookahead,
                                            stamp=datetime.now().strftime("%Y%m%d_%H%M%S"))
             video_path = os.path.join(RESULTS_DIR, video_name)
             recorder = WindowRecorder(env.CLIENT, video_path)
@@ -244,18 +258,31 @@ if __name__ == "__main__":
         n_steps = int((traj.T + END_MARGIN_SEC) * SIMULATION_FREQ_HZ)
         start = time.time()
         # The env steps at the physics rate (one physics step per env.step(), so the GUI,
-        # the camera and sync move smoothly); the MPC runs every STEPS_PER_MPC steps and its
-        # command is held in between, which is exactly what a 24 Hz env would do
+        # the camera and sync move smoothly).
+        # full: the MPC runs every STEPS_PER_MPC steps and its command is held in between,
+        #   which is exactly what a 24 Hz env would do.
+        # cascade: the controller is called at every step; it solves its MPC every
+        #   CASCADE_DT / CTRL_TIMESTEP = 24 steps (exactly 0.1 s at 240 Hz) and runs the
+        #   inner PID at every step on the interpolated MPC prediction.
         for i in range(n_steps):
             t = i * env.CTRL_TIMESTEP
-            if i % STEPS_PER_MPC == 0:
-                target = traj.pos(t + args.lookahead)
+            target = traj.pos(t + args.lookahead)
+            mpc_solved = False
+            if args.mpc == "cascade":
+                action[0, :], _, _ = mpc.computeControlFromState(env.CTRL_TIMESTEP, obs[0], i,
+                                                                 target_pos=target)
+                mpc_solved = i % mpc._pid_steps_per_mpc == 0
+                prediction = mpc._x_pred[0:3, :]
+            elif i % STEPS_PER_MPC == 0:
                 action[0, :] = mpc.computeControlFromState(MPC_DT, obs[0], target)
+                mpc_solved = True
+                prediction = mpc.predicted_positions
+            if mpc_solved:
                 stats = getattr(mpc.problem, "solver_stats", None)
                 if stats is not None and stats.solve_time is not None:
                     solve_times.append(stats.solve_time)
                 if env.GUI:
-                    draw_prediction(env.CLIENT, mpc.predicted_positions, pred_ids)
+                    draw_prediction(env.CLIENT, prediction, pred_ids)
 
             obs, _, terminated, truncated, _ = env.step(action)
             # tracking error against where the drone should be now (not the lookahead target)
