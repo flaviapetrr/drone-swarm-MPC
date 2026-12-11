@@ -1,5 +1,5 @@
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, astuple
 
 from src.MPC.DISTRIBUTED.core_rules import apply_core_rules
 from gym_pybullet_drones.control.BaseControl import BaseControl
@@ -16,12 +16,6 @@ from src.mpc_template import (
     ConstraintRule,
     CostRule,
 )
-
-
-@dataclass
-class DistributedDataBundle:
-    state: np.ndarray
-    previous_u: np.ndarray
 
 
 class DistributedMPCDynamics(DynamicsTemplate):
@@ -83,6 +77,8 @@ class DistributedMPCDynamics(DynamicsTemplate):
 
         self.dt = dt
         self.u_scale = np.array([mass * g, 3e-3, 3e-3, 1e-3], dtype=dtype)
+        self.H_u = H_u
+        self.H_p = H_p
 
         """
         Discretize the state matrices
@@ -115,60 +111,55 @@ class DistributedMPCDynamics(DynamicsTemplate):
         Projected predicition matrices
         """
         C_p_stacked = np.kron(np.eye(H_p, dtype=dtype), self.C_p)
+        self.C_p_stacked = C_p_stacked
         self.P_X_hat = C_p_stacked @ self.P_X
         self.P_U_hat = C_p_stacked @ self.P_U
 
-    def get_curr_x_vi(self, x: np.ndarray) -> np.ndarray:
+    def get_curr_zi(self, x: np.ndarray) -> np.ndarray:
+        assert self._d is not None, "Please set the offset distance with set_offset"
         return x.reshape(12) - self._d_tilde.reshape(12)
 
     def next_x(self, x, u):
+        """
+        Steps forward in the dynamics, computing k+1 from k
+
+        x - state at k
+        u - input at k
+        """
         return self.A_d @ x + self.B_d @ u
 
-    def next_X_vi(self, x, u):
-        curr_x_vi = self.get_curr_x_vi(x)
-        return self.P_X @ curr_x_vi + self.P_U @ u
+    def next_X_pred_i(self, x, u):
+        """
+        Computes the predicted X matrix (k+1, k+H_u)
 
-    def next_Z_vi(self, x, u):
-        curr_x_vi = self.get_curr_x_vi(x)
-        return self.P_X_hat @ curr_x_vi + self.P_U_hat @ u
+        x - state at k
+        u - input at k
 
-    def predict_neighbor_z(
-        self,
-        x_j: np.ndarray,
-        d_tilde_j: np.ndarray,
-        u_prev_j: np.ndarray,
-        H_u: int,
-    ) -> np.ndarray:
-        """Predicts neighbor j's virtual positions (3, H_p) assuming constant u_prev_j over H_u."""
-        x_v_j = x_j.reshape(12, 1) - d_tilde_j.reshape(12, 1)
-        U_assumed_j = np.zeros((4 * H_u, 1), dtype=float)
-        U_assumed_j[:4, 0] = np.asarray(u_prev_j).reshape(4)
-        Z_hat_j = self.P_X_hat @ x_v_j + self.P_U_hat @ U_assumed_j  # (3 * H_p, 1)
-        return Z_hat_j.reshape(-1, 3).T  # reshape to (3, H_p)
+        Returns:
+        Matrix X
+        """
 
-    def Q_i(self, neighbour_information, num_neighbours, curr_x_vi):
-        # WARNING: This is subject to change due design decision required
-        # Currently uses scheme 1: Paper
-        tot = 0
-        for j in range(num_neighbours):
-            x_j = neighbour_information.state[j, :]
-            u_j = neighbour_information.previous_u[j, :]
-            tot += self.next_Z_vi(self.get_curr_x_vi(x_j), np.vstack([u_j] * 4))
+        return self.P_X @ x + self.P_U @ u
 
-        tot /= num_neighbours + 1
+    def next_Z_vi(self, x, u_stacked):
+        """
+        Computes the predicted offseted state matrix Z (k+1, k+H_u)
+        Note: It fitst computes the new horizon dynamics for the position only
+        """
 
-        tot += 1 / (num_neighbours + 1) * self.P_X_hat * curr_x_vi
+        predicted_positions = self.C_p_stacked @ self.next_X_pred_i(x, u_stacked)
 
-        return tot
+        return predicted_positions
 
-    def S_i(self, num_neighbours):
-        return (self.P_U_hat) / (num_neighbours + 1)
-
-    def next_R_i(self, neighbour_information, num_neighbours, curr_x_vi, u):
-        return (
-            self.Q_i(neighbour_information, num_neighbours, curr_x_vi)
-            + self.S_i(num_neighbours) @ u.value
+    def predict_neighbour_positions(self, state_j, last_u_j, dynamics_j):
+        """Predicted real positions of neighbour j, shape (3*H_p,)."""
+        assumed_U_j = np.tile(np.asarray(last_u_j).reshape(4), self.H_u).reshape(
+            -1, 1
         )
+        return (
+            dynamics_j.C_p_stacked
+            @ (dynamics_j.P_X @ state_j.reshape(12, 1) + dynamics_j.P_U @ assumed_U_j)
+        ).reshape(-1)
 
     def discretize(self):
         """Exact zero-order-hold discretisation of x' = A x + B (u_scale * u_tilde)."""
@@ -220,6 +211,16 @@ class DistributedMPCDynamics(DynamicsTemplate):
         return P_U
 
 
+@dataclass
+class DistributedDataBundle:
+    state: np.ndarray
+    previous_u: np.ndarray
+    dynamics: DistributedMPCDynamics
+
+    def __iter__(self):
+        return iter(astuple(self))
+
+
 class DistributedMPCController(BaseControl, ControllerTemplate):
     """MPC controller returning four motor RPMs for one drone."""
 
@@ -235,6 +236,7 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
         min_rpm: float = 0.0,
         max_rpm: float = 0.0,
         hover_rpm: float = 0.0,
+        consensus_weight: float = 20.0,
     ) -> None:
         super().__init__(drone_model=drone_model, g=g)
 
@@ -313,6 +315,7 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
         self.dt = float(dt)
         self.D = safety_limit
         self.E = comms_limit
+        self.consensus_weight = float(consensus_weight)
 
         """
         Controller Variables/Parameters
@@ -328,8 +331,7 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
         # Target State (position)
         self.xtarget = cp.Parameter(3)
 
-        self.neighbor_z_sum = cp.Parameter((3, self.H_p), value=np.zeros((3, self.H_p)))
-        self.num_neighbors = cp.Parameter(nonneg=True, value=0.0)
+        # self.neighbor_z_sum = cp.Parameter((3, self.H_p), value=np.zeros((3, self.H_p)))
 
         """
         Copy the template stuff
@@ -337,11 +339,41 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
 
         ControllerTemplate.__init__(self)
 
+        """
+        Distributed Control
+        """
+
+        self.neighbours: dict[int, DistributedDataBundle] = {}
+        self.n_neighbours = cp.Parameter(nonneg=True, value=0.0)
+        self.neighbour_z_sum = cp.Parameter(
+            (3, self.H_p), value=np.zeros((3, self.H_p))
+        )
+        self.neighbour_z_sum_scaled = cp.Parameter(
+            (3, self.H_p), value=np.zeros((3, self.H_p))
+        )
+        self.consensus_scale = cp.Parameter(
+            nonneg=True,
+            value=0.0,
+        )
+
         # Last API thing
         self.reset()
 
     def reset(self):
         super().reset()
+
+        if hasattr(self, "problem"):
+            self.problem = None
+
+        if not hasattr(self, "neighbours"):
+            return
+
+        self.neighbours.clear()
+        self.neighbour_z_sum.value = np.zeros((3, self.H_p))
+        self.neighbour_z_sum_scaled.value = np.zeros((3, self.H_p))
+        self.n_neighbours.value = 0.0
+        self.consensus_scale.value = 0.0
+        self.predicted_positions = None
 
     def computeControlFromState(
         self,
@@ -357,7 +389,7 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
         ), "Please call set_offset before computing the control"
 
         # Unpack the state coming from the API
-        cur_pos, cur_quat, cur_vel, cur_ang_vel = self._unpack_state(state)
+        cur_pos, cur_quat, cur_vel, cur_ang_vel = unpack_state(state)
 
         # Compute the virtual position
         x = np.concatenate(
@@ -369,7 +401,7 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
             ]
         )
 
-        self.x0.value = self.dynamics.get_curr_x_vi(x)
+        self.x0.value = x
         # Set the target
         self.xtarget.value = target_pos
 
@@ -381,6 +413,8 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
         self,
         control_timestep,
     ):
+        if not np.isclose(control_timestep, self.dt):
+            raise ValueError(f"Expected dt={self.dt}, got {control_timestep}")
 
         if self.problem is None:
 
@@ -426,14 +460,6 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
     def _add_core_constraints(self):
         apply_core_rules(self)
 
-    def _unpack_state(self, state):
-        """
-        BaseAviary state: pos[0:3], quaternion[3:7] (x, y, z, w), rpy[7:10],
-        velocity[10:13], angular velocity[13:16], motor RPM[16:20].
-        Model quaternion slot is the vector part q_xyz, i.e., state[3:6].
-        """
-        return state[0:3], state[3:6], state[10:13], state[13:16]
-
     # Properties to protect important variables from being manually changed
     @property
     def x(self) -> cp.Variable:
@@ -446,6 +472,11 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
     @property
     def horizon(self) -> int:
         return self.H_p
+
+    @property
+    def stacked_control(self) -> cp.Variable:
+        """Stack u[:, k] as [u(k), u(k+1), ..., u(k+Hu-1)]"""
+        return cp.hstack([self.u[:, k] for k in range(self.H_u)])
 
     # Named accessors for the various state stuff
     def pos(self, k: int) -> cp.Expression:
@@ -466,27 +497,28 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
         self.dynamics._d = distance_vec
         self.dynamics._d_tilde = np.vstack([distance_vec, np.zeros((9, 1))])
 
-    def update_neighbour_information(
-        self,
-        neighbour_states: np.ndarray,
-        neighbour_prev_u: np.ndarray,
-        neighbour_d_tilde: np.ndarray,
-    ) -> None:
-        """
-        neighbour_states:  shape (num_neighbours, 12)
-        neighbour_prev_u:  shape (num_neighbours, 4)
-        neighbour_d_tilde: shape (num_neighbours, 12)
-        """
-        num_n = neighbour_states.shape[0]
-        z_sum = np.zeros((3, self.H_p), dtype=float)
-
-        for idx in range(num_n):
-            z_sum += self.dynamics.predict_neighbor_z(
-                x_j=neighbour_states[idx],
-                d_tilde_j=neighbour_d_tilde[idx],
-                u_prev_j=neighbour_prev_u[idx],
-                H_u=self.H_u,
+    def update_neighbour_information(self, sliced_graph):
+        self.neighbours = sliced_graph
+        n = len(sliced_graph)
+        self.n_neighbours.value = float(n)
+        z_sum = np.zeros((3, self.H_p))
+        for info in sliced_graph.values():
+            p_j = self.dynamics.predict_neighbour_positions(
+                info.state, info.previous_u, info.dynamics
             )
+            z_j = p_j.reshape(self.H_p, 3).T - info.dynamics._d.reshape(
+                3, 1
+            )  # virtual position
+            z_sum += z_j
+        self.neighbour_z_sum.value = z_sum
+        self.neighbour_z_sum_scaled.value = z_sum / (n + 1)
+        self.consensus_scale.value = n / (n + 1)
 
-        self.neighbor_z_sum.value = z_sum
-        self.num_neighbors.value = float(num_n)
+
+def unpack_state(state):
+    """
+    BaseAviary state: pos[0:3], quaternion[3:7] (x, y, z, w), rpy[7:10],
+    velocity[10:13], angular velocity[13:16], motor RPM[16:20].
+    Model quaternion slot is the vector part q_xyz, i.e., state[3:6].
+    """
+    return state[0:3], state[3:6], state[10:13], state[13:16]

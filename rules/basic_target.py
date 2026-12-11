@@ -42,12 +42,16 @@ def velocity_cost(ctrl: "ControllerTemplate", step: int, weight: float = 1.0):
     return weight * cp.sum_squares(ctrl.vel(step))
 
 
+def ang_velocity_cost(ctrl: "ControllerTemplate", step: int, weight: float = 1.0):
+    return weight * cp.sum_squares(ctrl.ang_vel(step))
+
+
 def apply(
     ctrl: "ControllerTemplate",
 ) -> None:
 
     # Hard position limits at steps 0..horizon-1
-    ctrl.add_constraint(position_bounds, steps=range(0, ctrl.horizon))
+    # ctrl.add_constraint(position_bounds, steps=range(0, ctrl.horizon))
 
     ctrl.add_cost(velocity_cost, steps=range(0, ctrl.horizon + 1))
 
@@ -56,4 +60,6 @@ def apply(
         distance_cost,
         steps=range(0, ctrl.horizon + 1),
     )
-    ctrl.add_cost(input_cost, steps=range(0, ctrl.horizon))
+
+    ctrl.add_cost(ang_velocity_cost, steps=range(0, ctrl.horizon + 1))
+    # ctrl.add_cost(input_cost, steps=range(0, ctrl.horizon))

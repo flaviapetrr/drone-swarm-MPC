@@ -44,51 +44,26 @@ def distance_cost(
     step: int,
     weight: float = 10.0,
 ):
-    tgt = ctrl.xtarget
-    return weight * cp.sum_squares(ctrl.pos(step) - tgt)
+    """
+    Error in the formations center to the destination
+    """
+    d_i = np.asarray(ctrl.dynamics._d).reshape(3)
+    tgt = ctrl.xtarget + d_i
+    return weight * cp.sum_squares(ctrl.pos(step + 1) - tgt)
 
 
-def vargas_cost(
-    ctrl: "DistributedMPCController",
-    step: int,
-    lam: float = 20.0,
-    gamma: float = 1000.0,
-):
-    cost = 0
-    denom = ctrl.num_neighbors + 1.0
-
-    # 1. Consensus tracking cost across prediction horizon (t = 1 ... H_p)
-    for t in range(1, ctrl.H_p + 1):
-        z_i_t = ctrl.pos(t)
-        error_t = (ctrl.num_neighbors * z_i_t - ctrl.neighbor_z_sum[:, t - 1]) / denom
-        cost += lam * cp.sum_squares(error_t)
-
-    # 2. Control effort cost across control horizon (t = 0 ... H_u - 1)
-    for t in range(ctrl.H_u):
-        cost += gamma * cp.sum_squares(ctrl.u[:, t])
-
-    return cost
+def vargas_distance_cost(ctrl, step, lam=None):
+    d_i = np.asarray(ctrl.dynamics._d).reshape(3)
+    z_i = ctrl.pos(step + 1) - d_i
+    # neighbour_z_sum_scaled contains sum_j(z_j) / (n + 1).  Keeping the
+    # scaling in a Parameter value keeps this expression DPP-compatible.
+    error = ctrl.consensus_scale * z_i - ctrl.neighbour_z_sum_scaled[:, step]
+    return (ctrl.consensus_weight if lam is None else lam) * cp.sum_squares(error)
 
 
-# def vargas_cost(ctrl: "DistributedMPCController", step: int, l=0.01, gamma=0.01):
-#     V = np.multiply(np.eye(ctrl.H_p), np.eye(3) * l)
-#     TAU = np.multiply(np.eye(ctrl.H_u), np.eye(4) * gamma)
-#     H_i = (
-#         2
-#         * (ctrl.dynamics.P_U_hat - ctrl.dynamics.S_i).T
-#         @ V
-#         @ (ctrl.dynamics.P_U_hat - ctrl.dynamics.S_i)
-#         + 2 * TAU
-#     )
-#     f_i = 2
-#         * (ctrl.dynamics.P_U_hat - ctrl.dynamics.S_i).T
-#         @ V
-#         @ (ctrl.dynamics.P_X_hat @ ctrl.dynamics.get_curr_x_vi(ctrl.x) - ctrl.dynamics.Q_i)
-#
-#     phi = 0.5 * ctrl.u.T @ H_i @ ctrl.u + f_i.T @ ctrl.u
-#
-#     #NOTE: We have excluded the g_i term
-#     return phi
+def vargas_energy_cost(ctrl, step, gamma=300.0, w=(1.0, 1.0, 1.0, 1.0)):
+    w = np.asarray(w, dtype=float).reshape(4)
+    return gamma * cp.sum_squares(cp.multiply(w, ctrl.u[:, step]))
 
 
 def apply_core_rules(
@@ -99,5 +74,6 @@ def apply_core_rules(
     ctrl.add_constraint(dynamics_constraint, steps=range(0, ctrl.H_p))
     # Motor bounds only apply over the active control horizon H_u
     ctrl.add_constraint(motor_force_bounds, steps=range(0, ctrl.H_u))
-    ctrl.add_cost(distance_cost, steps=range(0, ctrl.horizon))
-    ctrl.add_cost(vargas_cost, steps=[0])
+    ctrl.add_cost(distance_cost, steps=range(0, ctrl.H_p))
+    ctrl.add_cost(vargas_energy_cost, steps=range(0, ctrl.H_u))
+    ctrl.add_cost(vargas_distance_cost, steps=range(0, ctrl.H_p))

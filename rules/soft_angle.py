@@ -46,8 +46,8 @@ def ang_vel_cost(ctrl: "ControllerTemplate", step: int, weight: float = 0.1):
 
 
 def apply(ctrl: "ControllerTemplate") -> None:
-    LAMBDA_1 = 1000.0  # penalty on roll perturbation slack
-    LAMBDA_2 = 1000.0  # penalty on pitch perturbation slack
+    LAMBDA_1 = 10000.0  # penalty on roll perturbation slack
+    LAMBDA_2 = 10000.0  # penalty on pitch perturbation slack
     tilt_weights = np.array([LAMBDA_1, LAMBDA_2])
 
     # Slack block must exist before any rule uses it

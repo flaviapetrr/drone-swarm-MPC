@@ -18,9 +18,12 @@ from src.MPC.DISTRIBUTED.controller import (
     DistributedDataBundle,
     DistributedMPCDynamics,
     DistributedMPCController,
+    unpack_state,
 )
 
 from utils.graph_drones import place_drones, radius_graph_dict
+from utils.formation import generate_circle_offsets
+from utils.pybullet_debug import draw_waypoints
 from rules.soft_angle import apply as apply_soft_angle
 
 
@@ -45,22 +48,47 @@ def draw_prediction_points(client_id, positions, debug_item_ids):
 
 
 DRONE = DroneModel.CF2X
-NUM_DRONES = 3
+NUM_DRONES = 5
 SIMULATION_FREQ_HZ = 240
 CONTROL_FREQ_HZ = 24
 DURATION_SEC = 10
 H_P = 30
 H_U = 15
-TARGET_POS = np.array([6.0, 0.0, 1.0])
+WAYPOINTS = np.array(
+    [[2.0, 0.0, 1.0], [4.0, 2.0, 1.5], [6.0, 0.0, 1.0]],
+    dtype=float,
+)
+WAYPOINT_TOLERANCE = 0.1
 SAFETY_DISTANCE = 0.5
 COMMUNICATION_LIMIT = 10.0
 
 
+offsets = generate_circle_offsets(NUM_DRONES, radius=1.0)
 initial_xyzs = place_drones(NUM_DRONES, SAFETY_DISTANCE, box_size=(5.5, 5.5, 5.0))
 indices_graph = radius_graph_dict(initial_xyzs, COMMUNICATION_LIMIT)
 initial_rpys = np.zeros((NUM_DRONES, 3))
 
 assert initial_xyzs.shape == (NUM_DRONES, 3)
+assert set(indices_graph) == set(range(NUM_DRONES))
+assert all(
+    set(neighbour_ids) <= set(range(NUM_DRONES)) and drone_id not in neighbour_ids
+    for drone_id, neighbour_ids in indices_graph.items()
+)
+assert all(
+    np.linalg.norm(initial_xyzs[drone_id] - initial_xyzs[neighbour_id])
+    <= COMMUNICATION_LIMIT
+    for drone_id, neighbour_ids in indices_graph.items()
+    for neighbour_id in neighbour_ids
+)
+assert all(
+    drone_id in indices_graph[neighbour_id]
+    for drone_id, neighbour_ids in indices_graph.items()
+    for neighbour_id in neighbour_ids
+)
+pairwise_distances = np.linalg.norm(
+    initial_xyzs[:, None, :] - initial_xyzs[None, :, :], axis=-1
+)
+assert np.all(pairwise_distances[np.triu_indices(NUM_DRONES, 1)] > SAFETY_DISTANCE)
 
 os.makedirs("results/", exist_ok=True)
 
@@ -73,7 +101,7 @@ env = OurModel(
     pyb_freq=SIMULATION_FREQ_HZ,
     ctrl_freq=CONTROL_FREQ_HZ,
     gui=True,
-    record=False,
+    record=True,
     output_folder="results/",
     obstacles=False,
     user_debug_gui=False,
@@ -93,17 +121,17 @@ controllers = [
         min_rpm=0.0,
         max_rpm=env.MAX_RPM,
         hover_rpm=env.HOVER_RPM,
+        consensus_weight=1.0,
     )
     for i in range(NUM_DRONES)
 ]
+
+dynamics = [c.dynamics for c in controllers]
 
 for controller in controllers:
     apply_soft_angle(controller)
 
 
-offsets = np.array(
-    [[0.5, 0.0, 0.0], [-0.25, 0.433, 0.0], [-0.25, -0.433, 0.0]], dtype=float
-)
 d_tilde_array = np.hstack([offsets, np.zeros((NUM_DRONES, 9), dtype=float)])
 
 for i in range(NUM_DRONES):
@@ -116,13 +144,22 @@ logger = Logger(
 )
 
 
-def collect_states(obs_dict: dict, num_drones: int) -> np.ndarray:
+def collect_neighbours(
+    obs_dict: dict, action_array: np.ndarray, num_drones: int, dynamics=dynamics
+) -> dict[int, DistributedDataBundle]:
     """Extracts (num_drones, 12) state array matching [pos, q_xyz, vel, pqr]."""
-    states = np.zeros((num_drones, 12), dtype=float)
+
+    assert action_array.shape == (num_drones, 4)
+    assert obs_dict.__len__() == num_drones
+
+    state_dict = {}
     for idx in range(num_drones):
-        s = obs_dict[idx]
-        states[idx] = np.concatenate([s[0:3], s[3:6], s[10:13], s[13:16]])
-    return states
+        curr_state = np.asarray(unpack_state(obs_dict[idx]))
+        action = action_array[idx, :]
+        state_dict[idx] = DistributedDataBundle(
+            curr_state, action, dynamics=dynamics[idx]
+        )
+    return state_dict
 
 
 # Store the results
@@ -135,59 +172,52 @@ try:
     # Reset
     obs, info = env.reset()
     time.sleep(3)
-    action = np.zeros((NUM_DRONES, 4))
+    action_array = np.zeros((NUM_DRONES, 4))
     prev_u_array = np.zeros((NUM_DRONES, 4))
     start = time.time()
 
     prediction_debug_item_ids = [[] for _ in range(NUM_DRONES)]
     client_id = env.getPyBulletClient()
-    p.addUserDebugPoints(
-        [TARGET_POS.tolist()],
-        [[0, 0, 1]],
-        pointSize=5,
-        lifeTime=0,
-        physicsClientId=client_id,
-    )
-    for offset in offsets:
-        x, y, z = TARGET_POS + offset
-        triangle = [
-            [x - 0.15, y - 0.0866, z],
-            [x + 0.15, y - 0.0866, z],
-            [x, y + 0.1732, z],
-        ]
-        for start_pos, end_pos in zip(triangle, triangle[1:] + triangle[:1]):
-            p.addUserDebugLine(
-                start_pos,
-                end_pos,
-                lineColorRGB=[1, 1, 0],
-                lineWidth=2,
-                lifeTime=0,
-                physicsClientId=client_id,
-            )
+    waypoint_debug_item_ids = []
+    rendered_waypoint_index = None
+    waypoint_index = 0
 
     for i in range(DURATION_SEC * CONTROL_FREQ_HZ):
         t = i / CONTROL_FREQ_HZ
 
-        # 1. Gather current 12D states and update communication graph
-        state_array = collect_states(obs, NUM_DRONES)
-        indices_graph = radius_graph_dict(state_array[:, 0:3], COMMUNICATION_LIMIT)
+        formation_position = np.mean(obs[:, 0:3], axis=0)
+        while (
+            waypoint_index < len(WAYPOINTS)
+            and np.linalg.norm(formation_position - WAYPOINTS[waypoint_index])
+            <= WAYPOINT_TOLERANCE
+        ):
+            waypoint_index += 1
+        if waypoint_index != rendered_waypoint_index:
+            draw_waypoints(
+                client_id, WAYPOINTS, waypoint_index, waypoint_debug_item_ids
+            )
+            rendered_waypoint_index = waypoint_index
+        if waypoint_index == len(WAYPOINTS):
+            break
+        target_pos = WAYPOINTS[waypoint_index]
+
+        # 1. Gather current 12D states
+        neighbour_dict = collect_neighbours(obs, prev_u_array, NUM_DRONES)
+        indices_graph = radius_graph_dict(obs[:, 0:3], COMMUNICATION_LIMIT)
 
         # 2. Broadcast/update neighbor states, previous inputs, and offsets
         for drone_id, neighbour_ids in indices_graph.items():
-            controllers[drone_id].update_neighbour_information(
-                neighbour_states=state_array[neighbour_ids, :],
-                neighbour_prev_u=prev_u_array[neighbour_ids, :],
-                neighbour_d_tilde=d_tilde_array[neighbour_ids, :],
-            )
+            subset = {k: neighbour_dict[k] for k in neighbour_ids}
+            controllers[drone_id].update_neighbour_information(subset)
 
         # 3. Solve distributed MPC for each drone independently
         for drone_id in range(NUM_DRONES):
-            action[drone_id, :] = controllers[drone_id].computeControlFromState(
-                env.CTRL_TIMESTEP, obs[drone_id], TARGET_POS
+            action_array[drone_id, :] = controllers[drone_id].computeControlFromState(
+                env.CTRL_TIMESTEP, obs[drone_id], target_pos
             )
             draw_prediction_points(
                 client_id,
-                controllers[drone_id].predicted_positions + offsets[drone_id][:, None],
+                controllers[drone_id].predicted_positions,
                 prediction_debug_item_ids[drone_id],
             )
             logger.log(drone=drone_id, timestamp=t, state=obs[drone_id])
@@ -201,12 +231,23 @@ try:
             prev_u_array[drone_id, :] = controllers[drone_id]._u_prev_i
 
         # 5. Step environment
-        obs, _, terminated, truncated, _ = env.step(action)
+        obs, _, terminated, truncated, _ = env.step(action_array)
+        formation_position = np.mean(obs[:, 0:3], axis=0)
         step_errors = [
-            np.linalg.norm(obs[d][0:3] - (TARGET_POS + offsets[d]))
+            np.linalg.norm(obs[d][0:3] - (target_pos + offsets[d]))
             for d in range(NUM_DRONES)
         ]
         errors.append(float(np.mean(step_errors)))
+
+        if np.linalg.norm(formation_position - target_pos) <= WAYPOINT_TOLERANCE:
+            waypoint_index += 1
+            if waypoint_index != rendered_waypoint_index:
+                draw_waypoints(
+                    client_id, WAYPOINTS, waypoint_index, waypoint_debug_item_ids
+                )
+                rendered_waypoint_index = waypoint_index
+            if waypoint_index == len(WAYPOINTS):
+                break
 
         env.render()
         if env.GUI:
