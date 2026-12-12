@@ -7,6 +7,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+from utils.graph_drones import place_drones
 from rules.basic_target import apply as apply_basic_target
 from rules.soft_angle import apply as apply_soft_angle
 
@@ -16,6 +17,9 @@ from gym_pybullet_drones.utils.Logger import Logger
 
 from src.DRONE.drone_model import OurModel
 from src.MPC.FULL.controller import FullMPCController as SoftMPCController
+from utils.pybullet_debug import draw_waypoints
+
+np.random.seed(50)
 
 
 # IGNORE - Draws points for the future predicitions from MPC
@@ -43,12 +47,17 @@ NUM_DRONES = 1
 SIMULATION_FREQ_HZ = 240
 CONTROL_FREQ_HZ = 24
 DURATION_SEC = 10
-TARGET_POS = np.array([6.0, 0.0, 1.0])
+WAYPOINTS = np.array(
+    [[2.0, 0.0, 1.0]],
+    dtype=float,
+)
 
 # Soft-MPC
-SOFT_MPC_HORIZON = 15
+SOFT_MPC_HORIZON = 40
+WAYPOINT_TOLERANCE = 0.1
+SAFETY_DISTANCE = 0.5
 
-initial_xyzs = np.array([[0.0, 0.0, 0.1]])
+initial_xyzs = place_drones(NUM_DRONES, SAFETY_DISTANCE, box_size=(5.5, 5.5, 5.0), seed=50)
 initial_rpys = np.zeros((NUM_DRONES, 3))
 
 os.makedirs("results/", exist_ok=True)
@@ -106,11 +115,32 @@ try:
     prediction_line_ids = []
 
     client_id = soft_env.getPyBulletClient()
+    waypoint_debug_item_ids = []
+    rendered_waypoint_index = None
+    waypoint_index = 0
+    draw_waypoints(client_id, WAYPOINTS, waypoint_index, waypoint_debug_item_ids)
+    rendered_waypoint_index = waypoint_index
+
     for i in range(DURATION_SEC * CONTROL_FREQ_HZ):
         t = i / CONTROL_FREQ_HZ
 
+        while (
+            waypoint_index < len(WAYPOINTS)
+            and np.linalg.norm(soft_obs[0, 0:3] - WAYPOINTS[waypoint_index])
+            <= WAYPOINT_TOLERANCE
+        ):
+            waypoint_index += 1
+        if waypoint_index != rendered_waypoint_index:
+            draw_waypoints(
+                client_id, WAYPOINTS, waypoint_index, waypoint_debug_item_ids
+            )
+            rendered_waypoint_index = waypoint_index
+        if waypoint_index == len(WAYPOINTS):
+            break
+        target_pos = WAYPOINTS[waypoint_index]
+
         soft_action[0, :] = soft_mpc.computeControlFromState(
-            soft_env.CTRL_TIMESTEP, soft_obs[0], TARGET_POS
+            soft_env.CTRL_TIMESTEP, soft_obs[0], target_pos
         )
 
         # draw the predicted positions
@@ -128,8 +158,18 @@ try:
 
         soft_obs, _, soft_terminated, soft_truncated, _ = soft_env.step(soft_action)
 
-        soft_errors.append(np.linalg.norm(soft_obs[0][0:3] - TARGET_POS))
+        soft_errors.append(np.linalg.norm(soft_obs[0][0:3] - target_pos))
         soft_logger.log(drone=0, timestamp=t, state=soft_obs[0])
+
+        if np.linalg.norm(soft_obs[0, 0:3] - target_pos) <= WAYPOINT_TOLERANCE:
+            waypoint_index += 1
+            if waypoint_index != rendered_waypoint_index:
+                draw_waypoints(
+                    client_id, WAYPOINTS, waypoint_index, waypoint_debug_item_ids
+                )
+                rendered_waypoint_index = waypoint_index
+            if waypoint_index == len(WAYPOINTS):
+                break
 
         soft_env.render()
         if soft_env.GUI:

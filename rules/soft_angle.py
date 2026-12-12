@@ -37,14 +37,6 @@ def tilt_penalty(
     return cp.sum(cp.multiply(weights, cp.square(eps)))
 
 
-def quat_cost(ctrl: "ControllerTemplate", step: int, weight: float = 1.0):
-    return weight * cp.sum_squares(ctrl.quat(step))
-
-
-def ang_vel_cost(ctrl: "ControllerTemplate", step: int, weight: float = 0.1):
-    return weight * cp.sum_squares(ctrl.ang_vel(step))
-
-
 def apply(ctrl: "ControllerTemplate") -> None:
     LAMBDA_1 = 10000.0  # penalty on roll perturbation slack
     LAMBDA_2 = 10000.0  # penalty on pitch perturbation slack
@@ -61,7 +53,3 @@ def apply(ctrl: "ControllerTemplate") -> None:
         lambda c, k: tilt_penalty(c, k, tilt_weights, slack_step=k + 1),
         steps=range(0, ctrl.horizon),
     )
-
-    # ctrl.add_cost(quat_cost, steps=range(0, ctrl.horizon))
-    #
-    # ctrl.add_cost(ang_vel_cost, steps=range(0, ctrl.horizon))

@@ -52,13 +52,13 @@ def distance_cost(
     return weight * cp.sum_squares(ctrl.pos(step + 1) - tgt)
 
 
-def vargas_distance_cost(ctrl, step, lam=None):
+def vargas_distance_cost(ctrl, step, lam=0):
     d_i = np.asarray(ctrl.dynamics._d).reshape(3)
     z_i = ctrl.pos(step + 1) - d_i
     # neighbour_z_sum_scaled contains sum_j(z_j) / (n + 1).  Keeping the
     # scaling in a Parameter value keeps this expression DPP-compatible.
     error = ctrl.consensus_scale * z_i - ctrl.neighbour_z_sum_scaled[:, step]
-    return (ctrl.consensus_weight if lam is None else lam) * cp.sum_squares(error)
+    return lam * cp.sum_squares(error)
 
 
 def vargas_energy_cost(ctrl, step, gamma=300.0, w=(1.0, 1.0, 1.0, 1.0)):

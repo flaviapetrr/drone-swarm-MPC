@@ -153,9 +153,7 @@ class DistributedMPCDynamics(DynamicsTemplate):
 
     def predict_neighbour_positions(self, state_j, last_u_j, dynamics_j):
         """Predicted real positions of neighbour j, shape (3*H_p,)."""
-        assumed_U_j = np.tile(np.asarray(last_u_j).reshape(4), self.H_u).reshape(
-            -1, 1
-        )
+        assumed_U_j = np.tile(np.asarray(last_u_j).reshape(4), self.H_u).reshape(-1, 1)
         return (
             dynamics_j.C_p_stacked
             @ (dynamics_j.P_X @ state_j.reshape(12, 1) + dynamics_j.P_U @ assumed_U_j)
@@ -236,7 +234,6 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
         min_rpm: float = 0.0,
         max_rpm: float = 0.0,
         hover_rpm: float = 0.0,
-        consensus_weight: float = 20.0,
     ) -> None:
         super().__init__(drone_model=drone_model, g=g)
 
@@ -315,7 +312,6 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
         self.dt = float(dt)
         self.D = safety_limit
         self.E = comms_limit
-        self.consensus_weight = float(consensus_weight)
 
         """
         Controller Variables/Parameters

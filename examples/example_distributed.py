@@ -22,9 +22,12 @@ from src.MPC.DISTRIBUTED.controller import (
 )
 
 from utils.graph_drones import place_drones, radius_graph_dict
-from utils.formation import generate_circle_offsets
-from utils.pybullet_debug import draw_waypoints
+from utils.formation import assign_offsets_to_positions, generate_circle_offsets
+from utils.pybullet_debug import draw_target_markers, draw_waypoints
 from rules.soft_angle import apply as apply_soft_angle
+from rules.basic_target import velocity_cost, ang_velocity_cost
+
+np.random.seed(50)
 
 
 # IGNORE - Draws points for the future predicitions from MPC
@@ -48,14 +51,14 @@ def draw_prediction_points(client_id, positions, debug_item_ids):
 
 
 DRONE = DroneModel.CF2X
-NUM_DRONES = 5
+NUM_DRONES = 4
 SIMULATION_FREQ_HZ = 240
 CONTROL_FREQ_HZ = 24
 DURATION_SEC = 10
-H_P = 30
-H_U = 15
+H_P = 40
+H_U = 30
 WAYPOINTS = np.array(
-    [[2.0, 0.0, 1.0], [4.0, 2.0, 1.5], [6.0, 0.0, 1.0]],
+    [[2.0, 0.0, 1.0], [4.0, 2.0, 0.5], [-1.0, 1.0, 1.5]],
     dtype=float,
 )
 WAYPOINT_TOLERANCE = 0.1
@@ -63,8 +66,13 @@ SAFETY_DISTANCE = 0.5
 COMMUNICATION_LIMIT = 10.0
 
 
-offsets = generate_circle_offsets(NUM_DRONES, radius=1.0)
-initial_xyzs = place_drones(NUM_DRONES, SAFETY_DISTANCE, box_size=(5.5, 5.5, 5.0))
+offsets = generate_circle_offsets(NUM_DRONES, radius=2.0)
+if NUM_DRONES == 1:
+    offsets = np.zeros((1, 3))
+initial_xyzs = place_drones(
+    NUM_DRONES, SAFETY_DISTANCE, box_size=(5.5, 5.5, 5.0), seed=50
+)
+offsets = assign_offsets_to_positions(initial_xyzs, offsets, WAYPOINTS[0])
 indices_graph = radius_graph_dict(initial_xyzs, COMMUNICATION_LIMIT)
 initial_rpys = np.zeros((NUM_DRONES, 3))
 
@@ -101,7 +109,7 @@ env = OurModel(
     pyb_freq=SIMULATION_FREQ_HZ,
     ctrl_freq=CONTROL_FREQ_HZ,
     gui=True,
-    record=True,
+    record=False,
     output_folder="results/",
     obstacles=False,
     user_debug_gui=False,
@@ -121,7 +129,6 @@ controllers = [
         min_rpm=0.0,
         max_rpm=env.MAX_RPM,
         hover_rpm=env.HOVER_RPM,
-        consensus_weight=1.0,
     )
     for i in range(NUM_DRONES)
 ]
@@ -130,6 +137,13 @@ dynamics = [c.dynamics for c in controllers]
 
 for controller in controllers:
     apply_soft_angle(controller)
+    controller.add_cost(
+        lambda c, k: velocity_cost(c, k, weight=2), steps=range(1, controller.H_p + 1)
+    )
+    controller.add_cost(
+        lambda c, k: ang_velocity_cost(c, k, weight=1),
+        steps=range(1, controller.H_p + 1),
+    )
 
 
 d_tilde_array = np.hstack([offsets, np.zeros((NUM_DRONES, 9), dtype=float)])
@@ -178,6 +192,17 @@ try:
 
     prediction_debug_item_ids = [[] for _ in range(NUM_DRONES)]
     client_id = env.getPyBulletClient()
+    target_marker_debug_item_ids = []
+
+    def update_target_markers(index):
+        for item_id in target_marker_debug_item_ids:
+            p.removeUserDebugItem(item_id, physicsClientId=client_id)
+        target_marker_debug_item_ids.clear()
+        if index < len(WAYPOINTS):
+            target_marker_debug_item_ids.extend(
+                draw_target_markers(client_id, WAYPOINTS[index], offsets)
+            )
+
     waypoint_debug_item_ids = []
     rendered_waypoint_index = None
     waypoint_index = 0
@@ -185,7 +210,9 @@ try:
     for i in range(DURATION_SEC * CONTROL_FREQ_HZ):
         t = i / CONTROL_FREQ_HZ
 
-        formation_position = np.mean(obs[:, 0:3], axis=0)
+        formation_position = (
+            obs[0, 0:3] if NUM_DRONES == 1 else np.mean(obs[:, 0:3], axis=0)
+        )
         while (
             waypoint_index < len(WAYPOINTS)
             and np.linalg.norm(formation_position - WAYPOINTS[waypoint_index])
@@ -196,6 +223,7 @@ try:
             draw_waypoints(
                 client_id, WAYPOINTS, waypoint_index, waypoint_debug_item_ids
             )
+            update_target_markers(waypoint_index)
             rendered_waypoint_index = waypoint_index
         if waypoint_index == len(WAYPOINTS):
             break
@@ -203,7 +231,6 @@ try:
 
         # 1. Gather current 12D states
         neighbour_dict = collect_neighbours(obs, prev_u_array, NUM_DRONES)
-        indices_graph = radius_graph_dict(obs[:, 0:3], COMMUNICATION_LIMIT)
 
         # 2. Broadcast/update neighbor states, previous inputs, and offsets
         for drone_id, neighbour_ids in indices_graph.items():
@@ -232,7 +259,9 @@ try:
 
         # 5. Step environment
         obs, _, terminated, truncated, _ = env.step(action_array)
-        formation_position = np.mean(obs[:, 0:3], axis=0)
+        formation_position = (
+            obs[0, 0:3] if NUM_DRONES == 1 else np.mean(obs[:, 0:3], axis=0)
+        )
         step_errors = [
             np.linalg.norm(obs[d][0:3] - (target_pos + offsets[d]))
             for d in range(NUM_DRONES)
@@ -245,6 +274,7 @@ try:
                 draw_waypoints(
                     client_id, WAYPOINTS, waypoint_index, waypoint_debug_item_ids
                 )
+                update_target_markers(waypoint_index)
                 rendered_waypoint_index = waypoint_index
             if waypoint_index == len(WAYPOINTS):
                 break
@@ -266,7 +296,7 @@ finally:
         print(
             f"[distributed] final mean error: {errors[-1]:.3f} m, max error: {np.max(errors):.3f} m, "
             f"mean OSQP solve: {1000 * np.mean(solve_times):.1f} ms, max: {1000 * np.max(solve_times):.1f} ms "
-            f"(per-drone solve, over {n_mpc_solves} total QP solves)"
+            f"(over {n_mpc_solves} total QP solves)"
         )
     logger.save()
     logger.save_as_csv("mpc_distributed")
