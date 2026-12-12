@@ -36,7 +36,7 @@ DRONE_START_Z = 0.1           # [m] drones start on the ground, on their slots a
 Z_START_GOAL = 1.0            # [m] centroid altitude at start (after take-off) and goal
 
 # --- via points ---
-N_WAYPOINTS = 4               # intermediate waypoints (start and goal excluded)
+N_WAYPOINTS = 3               # intermediate waypoints (start and goal excluded)
 WP_CLEAR = 2.0                # [m] reserved clearing radius around every via point
 WP_MIN_DY = 2.0               # [m] min |dy| between consecutive via points (start -> w1 -> ... -> wm)
 WP_Z_RANGE = (1.0, 3.0)       # [m] waypoint centroid altitude, uniform
@@ -86,7 +86,7 @@ VERTICAL_S_HIGH_BOTTOM = 1.6  # [m] high bars: z in [HIGH_BOTTOM, ceiling]   (pa
 VERTICAL_S_SPACING = 1.5      # [m] between consecutive bars along u
 # placement along the reference trajectory (at most one hidden obstacle per leg)
 HIDDEN_DS = 0.05              # [m] arc-length sampling step of the trajectory
-HIDDEN_APPROACH = 3.0         # [m] trajectory length between leaving a clearing and the obstacle (room to react)
+HIDDEN_APPROACH = 3.0         # [m] trajectory length from the previous via point to the obstacle (room to react)
 HIDDEN_WP_MARGIN = 0.5        # [m] extra xy distance from every clearing (beyond WP_CLEAR)
 HIDDEN_WIDTH_TOL = 0.3        # [m] accepted cross-section width: up to a straight corridor's + this
 HIDDEN_MAX_TURN = np.radians(25.0)  # [rad] max heading change of the trajectory over an obstacle footprint

@@ -15,6 +15,7 @@ Units are metres and radians. The frame is the gym-pybullet-drones world frame
 | 2 | world, validation, solvability oracle | done |
 | 3 | corridor generator, hand-made scenes | done |
 | 4 | PyBullet spawning, plotting | done |
+| hidden obstacles | obstacles in the corridors, unknown to the planner (branch `hidden-obstacles`) | in progress: shapes and candidate positions done, placement next |
 
 `world_generation` is a package. Run everything from the repo root, with the venv python:
 
@@ -44,7 +45,7 @@ world.obstacle_set().distance_lb(points)     # distances for the collision check
 | File | Purpose |
 |---|---|
 | `world_config.py` | Every number used by the world generation, plus `check_config()` |
-| `obstacles.py` | Parametric obstacles (`Box`, `Wall`, `Hoop`) described as lists of convex parts |
+| `obstacles.py` | Parametric obstacles (`Box`, `Wall`, `Hoop`, and the hidden `WindowWall`, `Serpentine`, `VerticalS`) described as lists of convex parts |
 | `geometry.py` | Distance to obstacles and free-space checks for the formation centroid |
 | `world.py` | `World` and `Waypoint` dataclasses, formation slot helpers, JSON save/load |
 | `validation.py` | `validate_world()` (invariants) and `check_solvable()` (3D solvability oracle) |
@@ -52,6 +53,7 @@ world.obstacle_set().distance_lb(points)     # distances for the collision check
 | `scenes.py` | `make_scene(name)`: hand-made scenes for figures and baselines |
 | `plot_world.py` | `plot_topdown()`, `plot_3d()`, `plot_gallery()` and the CLI |
 | `obstacle_spawning.py` | `ObstacleAviary(world, ...)`: a gym-pybullet-drones env with the world's obstacles and drone starts |
+| `hidden_obstacles.py` | Where hidden obstacles may go along the reference trajectory (placement: in progress) |
 
 ## The key idea: plan for one sphere
 
@@ -103,6 +105,7 @@ Every obstacle exposes:
 | `Box(center, size, yaw)` | Box anywhere in space, rotated about z only. One convex part |
 | `Wall(x, y, length, thickness, height, yaw)` | `Box` standing on the ground |
 | `Hoop(x, y, z, inner_radius, thickness, depth, yaw)` | Octagonal ring on a pole (8 ring segments + pole). Not used by the generator yet; kept for future waypoint objects |
+| `WindowWall`, `Serpentine`, `VerticalS` | Hidden corridor obstacles, made of `Box`es: see [Hidden corridor obstacles](#hidden-corridor-obstacles-in-progress) |
 
 `Hoop.for_clearance(x, y, z, inflation, kappa, ...)` sizes the hoop so that its usable opening radius
 (the circle inscribed in the octagon) is exactly `kappa * inflation`.
@@ -271,18 +274,26 @@ Guarantees, before trusses:
 - **(d)** there are no dead ends and no isolated corridors, and wasted wall is at most 10% of the
   arena.
 
-Seeds 0–49 all succeed (arena 36 × 20 m, 4 waypoints, 15 auxiliary nodes):
+Seeds 0–49 all succeed (arena 36 × 20 m, 3 waypoints, 15 auxiliary nodes):
 
 | Metric | Min | Median | p95 | Max |
 |---|---|---|---|---|
-| Tries | 1 | 2 | 9 | 16 |
-| Boxes | 494 | 576 | 664 | 684 |
-| Wasted wall (% of the arena) | 1 | 4 | 7 | 9 |
-| Fill nodes | 2 | 4 | 7 | 8 |
-| Graph path length start → goal [m] | 44 | 58 | 80 | 86 |
-| Blocked legs (out of 5) | 2 | 4 | 5 | 5 |
+| Tries | 1 | 1 | 3.5 | 4 |
+| Boxes | 524 | 601 | 667 | 716 |
+| Wasted wall (% of the arena) | 0 | 4.5 | 8 | 9 |
+| Fill nodes | 2 | 4 | 6 | 8 |
+| Graph path length start → goal [m] | 38 | 56 | 68 | 81 |
+| Blocked legs (out of 4) | 1 | 3 | 4 | 4 |
 
-A world takes 1.5 s to generate (median), and at most 1.8 s. Before the completion step, wasted
+A world takes 0.8 s to generate (median), and at most 1.7 s.
+
+The default went from 4 to 3 waypoints on 2026-12-12, for the hidden obstacles: with 4 waypoints
+the clearings covered about 45% of the reference trajectory, and the short legs left no room
+for an obstacle plus the approach before it. Branch `planning` keeps the 4-waypoint worlds. With
+4 waypoints the same seeds gave: tries median 2 (max 16), 494–684 boxes, graph path 44–86 m,
+2–5 blocked legs out of 5, 1.5 s per world.
+
+Before the completion step, wasted
 wall averaged 17% of the arena (up to 26%), with solid blocks up to 10 m thick; seeds that had
 dead ends kept them as distractors. With the earlier 24 × 14 m arena
 (3 waypoints, 7 auxiliary nodes) a world needed a median of 31 tries and had about 270 boxes; the
@@ -302,6 +313,11 @@ the oracle.
 | `single_waypoint` | One waypoint at the arena centre, z = 2 m |
 | `u_trap` | U of walls open towards the start (back wall at the arena centre, sides at y = ±3, 4 m deep). Local-minimum trap for the MPC-only baseline |
 | `slalom` | 4 walls evenly spaced between start and goal, alternating from the left and right edges, each covering 60 % of the width |
+
+`corridor_window()` (not in `make_scene`, it returns `(world, hidden)`): a 20 m straight corridor
+carved like the generated ones, start and goal at its ends, and a hidden `WindowWall` in the
+middle with a 1 × 1 m hole to the left of and above the straight reference. Test scene for the
+MPC; view it with `python tries/show_corridor_window.py [--3d | --pybullet]`.
 
 ## `plot_world.py`
 
@@ -332,6 +348,46 @@ as wire cylinders. `plot_gallery(seeds)` puts the top views of several seeds in 
 PyBullet has only the floor: the arena walls and ceiling are virtual. Spawning a corridor world
 (about 550–650 boxes) takes under 1 s and stepping stays fast, so batching into a single multi-body is not
 needed.
+
+## Hidden corridor obstacles (in progress)
+
+Obstacles placed inside the corridors, **on the reference trajectory**, and **unknown to the
+global planner**: they are added after the trajectory is planned, so the MPC must deviate locally.
+`World.obstacle_set()` keeps containing only the known obstacles. They are physical in PyBullet
+from t = 0. Sizes are in the hidden-obstacle block of `world_config.py` (placeholders, openings of
+1 m for one drone).
+
+| Class | Shape |
+|---|---|
+| `WindowWall` | wall closing the corridor with one rectangular hole (default 1 × 1 m) |
+| `Serpentine` | baffles attached alternately to the left and right walls, each leaving a 1 m gap: a horizontal S |
+| `VerticalS` | full-width bars alternating low (0 → 2.2 m) and high (1.6 m → ceiling): a vertical S. The ceiling is virtual, so the gap above a low bar exists only if the MPC respects it |
+
+All three share the frame of `CorridorObstacle`: anchor `(x, y)` on the corridor at floor level,
+`yaw` along the corridor, `u` along it, `v` across it (+ = left), `z` up. `left`/`right` are the
+distances to the wall faces and `anchor` (5 cm) is how far the parts go into the walls, so no slit
+is left.
+
+Placement rules agreed so far: at most one obstacle per leg; the type is random among those that
+fit; at least `HIDDEN_APPROACH` = 3 m of trajectory from the previous waypoint to the obstacle;
+serpentine and vertical S with 3 parts if they fit, otherwise 2; a world is accepted even if some
+legs get no obstacle.
+
+`hidden_obstacles.py` (step 1, done) finds where an obstacle may go. It measures the corridor
+cross-section on the known walls, perpendicular to the trajectory (ray marching on `distance_lb`).
+A point is a candidate if it is outside the clearings, has a physical wall on both sides, and the
+width is that of a normal corridor (junctions and open areas are rejected). The generator graph
+is not used: the corridors are made of short edges with many junctions, so graph-straight stretches
+were too short. On seeds 0–4 the window fits in 95% of the legs, a 3-part serpentine / vertical S
+in 35% and a 2-part one in 85%.
+
+```
+python -m world_generation.hidden_obstacles --seed 0     # plot of the candidate positions
+```
+
+Next: choose the obstacle per leg, fit its parameters to the trajectory (hole away from it,
+first baffle on its side, first bar at its altitude), check that it blocks the reference and
+leaves a passage, then save world + trajectory + hidden obstacles together.
 
 ## Tests
 

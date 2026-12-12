@@ -24,8 +24,9 @@ For an obstacle of footprint length L, centred at sample s, the anchor is valid 
 - every sample in [s - L/2, s + L/2] is ok;
 - the trajectory heading changes by at most HIDDEN_MAX_TURN over that footprint (the obstacle
   is straight, built in the frame of the heading at s);
-- at least HIDDEN_APPROACH metres of trajectory lie between the last clearing and s - L/2
-  (time to detect and react; this stretch need not be straight).
+- at least HIDDEN_APPROACH metres of trajectory lie between the previous via point and s - L/2
+  (time to detect and react; the clearing is free space where the drone already sees ahead,
+  so it counts; this stretch need not be straight).
 
 Units: metres and radians. Frame: world frame (x forward, y left, z up).
 """
@@ -109,6 +110,7 @@ def sample_candidates(world, s, points, p=None):
 
     Returns a dict of (M,) arrays:
       s, points (M, 3), leg (index of the leg the sample belongs to),
+      s_via (arc length of each via point, shape (m + 2,)),
       heading (unwrapped horizontal direction of flight [rad]), normal (M, 3) (left of it),
       d_left, d_right (distances from the trajectory to the known walls [m], inf if none),
       near_clearing, walled (a wall on both sides), narrow (width <= max_section_width), ok.
@@ -144,7 +146,8 @@ def sample_candidates(world, s, points, p=None):
     narrow = walled & (d_left + d_right <= w_max)
 
     ok = ~near_clearing & walled & narrow
-    return {"s": s, "points": points, "leg": leg, "heading": heading, "normal": normal,
+    return {"s": s, "points": points, "leg": leg, "s_via": np.array(s_via),
+            "heading": heading, "normal": normal,
             "d_left": d_left, "d_right": d_right, "near_clearing": near_clearing,
             "walled": walled, "narrow": narrow, "ok": ok}
 
@@ -166,7 +169,7 @@ def valid_anchors(cand, length, p):
 
     Conditions (module docstring): every sample in [s_i - length/2, s_i + length/2] is ok, the
     heading changes by at most HIDDEN_MAX_TURN over it, and at least HIDDEN_APPROACH [m] of
-    trajectory lie between the last clearing sample and s_i - length/2.
+    trajectory lie between the previous via point and s_i - length/2.
     """
     s, ok, heading = cand["s"], cand["ok"], cand["heading"]
     m = len(s)
@@ -179,10 +182,9 @@ def valid_anchors(cand, length, p):
     last = np.append(first[1:] - 1, m - 1)
     inside = ok & (s - half >= s[first][run]) & (s + half <= s[last][run])
 
-    # approach: trajectory length since the last clearing sample
-    idx = np.maximum.accumulate(np.where(cand["near_clearing"], np.arange(m), -1))
-    s_exit = np.where(idx >= 0, s[np.maximum(idx, 0)], s[0])
-    approach = s - half - s_exit >= p["HIDDEN_APPROACH"]
+    # approach: trajectory length since the previous via point (start of the sample's leg)
+    s_leg_start = cand["s_via"][cand["leg"]]
+    approach = s - half - s_leg_start >= p["HIDDEN_APPROACH"]
 
     # heading change over the footprint
     lo = np.searchsorted(s, s - half, side="left")

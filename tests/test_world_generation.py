@@ -475,7 +475,8 @@ def test_generator_rejects_bad_arguments():
     with pytest.raises(ValueError):
         generate_corridor_world(0, KAPPA_CORR=0.9)
     with pytest.raises(RuntimeError, match="after 1 tries"):
-        generate_corridor_world(0, max_tries=1)   # seed 0 needs more than 1 try
+        # 10 edge-disjoint routes per leg are impossible: every try is rejected
+        generate_corridor_world(0, max_tries=1, MIN_ROUTES=10)
 
 
 @pytest.mark.slow
