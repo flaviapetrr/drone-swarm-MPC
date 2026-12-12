@@ -4,7 +4,9 @@ Run from the repo root:
     python -m world_generation.obstacle_spawning --seed 0         # random corridor world
     python -m world_generation.obstacle_spawning --scene u_trap   # hand-made scene
     python -m world_generation.obstacle_spawning --json f.json    # saved world
-The demo shows the drones sitting on the ground at their start slots.
+    python -m world_generation.obstacle_spawning --seed 0 --hidden   # + hidden obstacles (red)
+The demo shows the drones sitting on the ground at their start slots. With --hidden the
+reference trajectory is drawn in green and the camera starts at the first hidden obstacle.
 
 Only the floor exists in PyBullet: the arena walls and ceiling are virtual (planner/MPC only).
 """
@@ -23,6 +25,9 @@ from world_generation.scenes import SCENES, make_scene
 from world_generation.world import World
 
 OBSTACLE_COLOR = [0.6, 0.6, 0.6, 1.0]   # grey
+HIDDEN_COLOR = [0.85, 0.1, 0.1, 1.0]    # red: hidden obstacles (unknown to the planner, but physical)
+REFERENCE_COLOR = [0.0, 0.7, 0.0]       # green debug line: reference trajectory
+REFERENCE_LINE_STEP = 5                 # draw one reference segment every this many samples
 CLEARING_COLOR = [1.0, 0.5, 0.0]        # orange debug lines: clearing circle and axis
 LABEL_COLOR = [0.8, 0.0, 0.0]           # red via point numbers
 CLEARING_SEGMENTS = 48                  # polyline segments per clearing circle
@@ -72,12 +77,22 @@ def draw_clearings(client, world):
                            physicsClientId=client)
 
 
-def spawn_world(world, client, draw=True):
+def draw_reference(client, points, color=REFERENCE_COLOR, step=REFERENCE_LINE_STEP):
+    """Debug polyline through the reference positions (n, 3), one segment every `step` samples."""
+    points = np.asarray(points, dtype=float)
+    idx = np.append(np.arange(0, len(points) - 1, step), len(points) - 1)
+    for a, b in zip(idx[:-1], idx[1:]):
+        p.addUserDebugLine(points[a], points[b], color, lineWidth=3, physicsClientId=client)
+
+
+def spawn_world(world, client, draw=True, hidden=None):
     """Spawn a whole world into an existing PyBullet simulation and return the World.
 
     world: an int seed (random corridor world, same seed -> same world) or a World.
     client: the PyBullet client id, e.g. env.CLIENT of any gym-pybullet-drones env.
     draw: also draw the clearings and via point labels (debug lines, visible in the GUI).
+    hidden: optional hidden obstacles (HiddenObstacle from hidden_obstacles.py, or plain
+        obstacles), spawned in red. They are physical from t = 0: only the planner ignores them.
 
     The returned World gives what the rest of the code needs: world.drone_starts (drone
     start positions), world.via_points(), world.legs(), world.inflation, ...
@@ -92,6 +107,8 @@ def spawn_world(world, client, draw=True):
         world = generate_corridor_world(int(world))
     for obstacle in world.obstacles:
         spawn_obstacle(client, obstacle, OBSTACLE_COLOR)
+    for h in hidden or []:
+        spawn_obstacle(client, getattr(h, "obstacle", h), HIDDEN_COLOR)
     if draw:
         draw_clearings(client, world)
     return world
@@ -100,13 +117,15 @@ def spawn_world(world, client, draw=True):
 class ObstacleAviary(CtrlAviary):
     """CtrlAviary whose obstacles and drone start positions come from a World.
 
+    hidden: optional hidden obstacles, spawned in red (see spawn_world).
     The generator graph (world.meta["graph"]) is never drawn: it is privileged information.
     """
 
-    def __init__(self, world, **kwargs):
+    def __init__(self, world, hidden=None, **kwargs):
         # Must be set before super().__init__(): BaseAviary.__init__ calls _housekeeping(),
         # which calls _addObstacles()
         self.world = world
+        self.hidden = hidden
         super().__init__(initial_xyzs=world.drone_starts,
                          num_drones=len(world.drone_starts),
                          obstacles=True,
@@ -114,7 +133,7 @@ class ObstacleAviary(CtrlAviary):
 
     def _addObstacles(self):
         """Called by the parent at every reset (obstacles=True)."""
-        spawn_world(self.world, self.CLIENT, draw=self.GUI)
+        spawn_world(self.world, self.CLIENT, draw=self.GUI, hidden=self.hidden)
 
 
 def load_world(args):
@@ -133,19 +152,51 @@ if __name__ == "__main__":
     source.add_argument("--seed", type=int, default=0, help="random corridor world (default 0)")
     source.add_argument("--scene", choices=sorted(SCENES), help="hand-made scene")
     source.add_argument("--json", help="world JSON file")
+    parser.add_argument("--hidden", action="store_true",
+                        help="also place and spawn the hidden obstacles (generated worlds only)")
+    parser.add_argument("--traj", default=None,
+                        help="with --hidden: reference .npz (default planning/trajectories/"
+                             "seed_<seed>.npz, else planned)")
     parser.add_argument("--duration", type=float, default=DEMO_DURATION_SEC, help="[s]")
     args = parser.parse_args()
 
     world = load_world(args)
+    hidden, reference = None, None
+    if args.hidden:
+        from world_generation.hidden_obstacles import place_hidden_obstacles, reference_for_seed
+        if world.seed is None:
+            parser.error("--hidden needs a generated world (--seed or a generated --json)")
+        t_ref, reference, _, _ = reference_for_seed(world, world.seed, args.traj).sample()
+        hidden, info = place_hidden_obstacles(world, t_ref, reference)
+        for h in hidden:
+            parts = "" if h.kind == "window" else f", {h.obstacle.count} parts"
+            print(f"leg {h.leg}: {h.kind}{parts}, blocks the reference for "
+                  f"t in [{h.t_in:.1f}, {h.t_out:.1f}] s")
     t0 = time.perf_counter()
-    env = ObstacleAviary(world, drone_model=DroneModel.CF2X, physics=Physics.PYB, gui=True)
-    print(f"{world.name}: {len(world.obstacles)} obstacles spawned in "
+    env = ObstacleAviary(world, hidden=hidden, drone_model=DroneModel.CF2X, physics=Physics.PYB,
+                         gui=True)
+    print(f"{world.name}: {len(world.obstacles)} obstacles"
+          f"{f' + {len(hidden)} hidden' if hidden else ''} spawned in "
           f"{time.perf_counter() - t0:.2f} s")
 
-    # Camera looking at the arena centre from the start side, from above
-    centre = world.bounds.mean(axis=0)
-    p.resetDebugVisualizerCamera(cameraDistance=20.0, cameraYaw=-90.0, cameraPitch=-55.0,
-                                 cameraTargetPosition=centre, physicsClientId=env.CLIENT)
+    if reference is not None:
+        draw_reference(env.CLIENT, reference)
+        for h in hidden:
+            lo, hi = h.obstacle.aabb()
+            p.addUserDebugText(f"{h.kind} (leg {h.leg})", [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2,
+                               hi[2] + 0.3], [0.6, 0.0, 0.0], textSize=1.5,
+                               physicsClientId=env.CLIENT)
+    if hidden:
+        # Camera on the first hidden obstacle, looking along the flight direction
+        ob = hidden[0].obstacle
+        p.resetDebugVisualizerCamera(cameraDistance=6.0, cameraYaw=np.degrees(ob.yaw) - 90.0 - 35.0,
+                                     cameraPitch=-25.0, cameraTargetPosition=[ob.x, ob.y, 1.5],
+                                     physicsClientId=env.CLIENT)
+    else:
+        # Camera looking at the arena centre from the start side, from above
+        centre = world.bounds.mean(axis=0)
+        p.resetDebugVisualizerCamera(cameraDistance=20.0, cameraYaw=-90.0, cameraPitch=-55.0,
+                                     cameraTargetPosition=centre, physicsClientId=env.CLIENT)
 
     # The drones just sit on the ground (zero motor speeds)
     action = np.zeros((len(world.drone_starts), 4))

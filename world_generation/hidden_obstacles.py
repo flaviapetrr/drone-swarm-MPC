@@ -475,16 +475,34 @@ def place_hidden_obstacles(world, times, points, seed=None, p=None):
     return placed, {"n_legs": n_legs, "n_placed": len(placed), "failures": dict(failures)}
 
 
-if __name__ == "__main__":
-    import argparse
+def reference_for_seed(world, seed, traj_path=None):
+    """Reference Trajectory of a generated world, for the command-line tools.
+
+    Loads traj_path, else planning/trajectories/seed_<seed>.npz if it exists, else plans the
+    route with random.seed(0) (plan_route uses Python's global RNG). planning is imported here,
+    not at module level, so the placement itself never depends on it.
+    """
     import os
     import random
+
+    from planning.rrt_star import plan_route
+    from planning.trajectory import Trajectory, fit_trajectory
+
+    path = traj_path or os.path.join("planning", "trajectories", f"seed_{seed}.npz")
+    if os.path.exists(path):
+        return Trajectory.load(path)
+    if traj_path:
+        raise FileNotFoundError(traj_path)
+    random.seed(0)
+    return fit_trajectory(world, plan_route(world)[0])[0]
+
+
+if __name__ == "__main__":
+    import argparse
 
     import matplotlib.pyplot as plt
     from matplotlib.patches import Polygon
 
-    from planning.rrt_star import plan_route
-    from planning.trajectory import Trajectory, fit_trajectory
     from world_generation.generators import generate_corridor_world
     from world_generation.plot_world import footprint, plot_topdown
 
@@ -499,12 +517,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     world = generate_corridor_world(args.seed)
-    traj_path = args.traj or os.path.join("planning", "trajectories", f"seed_{args.seed}.npz")
-    if os.path.exists(traj_path):
-        traj = Trajectory.load(traj_path)
-    else:
-        random.seed(0)
-        traj, _ = fit_trajectory(world, plan_route(world)[0])
+    traj = reference_for_seed(world, args.seed, args.traj)
     p = world.params
     t_dense, dense, _, _ = traj.sample()
     hidden, info = place_hidden_obstacles(world, t_dense, dense)
