@@ -497,14 +497,44 @@ def reference_for_seed(world, seed, traj_path=None):
     return fit_trajectory(world, plan_route(world)[0])[0]
 
 
+def describe_hidden(hidden):
+    """One text line per hidden obstacle: leg, type, parts, anchor and blocked time interval."""
+    lines = []
+    for h in hidden:
+        extra = f", {h.obstacle.count} parts" if h.kind != "window" else ""
+        lines.append(f"leg {h.leg}: {h.kind}{extra} at s = {h.s:.1f} m, blocks the reference "
+                     f"for t in [{h.t_in:.1f}, {h.t_out:.1f}] s")
+    return lines
+
+
+def plot_hidden(ax, hidden, reference=None):
+    """Draw hidden obstacles (red, labelled) and optionally the reference (n, 3) on a top view."""
+    from matplotlib.patches import Polygon
+
+    from world_generation.plot_world import footprint
+
+    if reference is not None:
+        ax.plot(reference[:, 0], reference[:, 1], "-", color="tab:green", lw=1.5,
+                label="reference", zorder=4)
+    for h in hidden:
+        for part in h.obstacle.convex_parts():
+            ax.add_patch(Polygon(footprint(part), closed=True, fc="tab:red", ec="darkred",
+                                 alpha=0.85, zorder=6))
+        ax.annotate(f"{h.kind} (leg {h.leg})", (h.obstacle.x, h.obstacle.y),
+                    textcoords="offset points", xytext=(6, -12), fontsize=8, color="darkred",
+                    weight="bold", zorder=7)
+    ax.plot([], [], "s", color="tab:red", label="hidden obstacles")
+    ax.legend(loc="upper left", fontsize=7, framealpha=0.9)
+    return ax
+
+
 if __name__ == "__main__":
     import argparse
 
     import matplotlib.pyplot as plt
-    from matplotlib.patches import Polygon
 
     from world_generation.generators import generate_corridor_world
-    from world_generation.plot_world import footprint, plot_topdown
+    from world_generation.plot_world import plot_topdown
 
     parser = argparse.ArgumentParser(description="Place the hidden obstacles of a world and plot them.")
     parser.add_argument("--seed", type=int, default=0, help="world seed")
@@ -522,29 +552,16 @@ if __name__ == "__main__":
     t_dense, dense, _, _ = traj.sample()
     hidden, info = place_hidden_obstacles(world, t_dense, dense)
 
-    for h in hidden:
-        ob = h.obstacle
-        extra = f", {ob.count} parts" if h.kind != "window" else ""
-        print(f"leg {h.leg}: {h.kind}{extra} at s = {h.s:.1f} m, blocks the reference for "
-              f"t in [{h.t_in:.1f}, {h.t_out:.1f}] s")
+    print("\n".join(describe_hidden(hidden)))
     print(f"{info['n_placed']}/{info['n_legs']} legs with an obstacle; failures {info['failures']}")
 
     ax = plot_topdown(world)
-    ax.plot(dense[:, 0], dense[:, 1], "-", color="tab:green", lw=1.5, label="reference", zorder=4)
     if args.candidates:
         s, pts = arc_length_resample(dense, p["HIDDEN_DS"])
         cand = sample_candidates(world, s, pts, p)
         ax.plot(pts[cand["ok"], 0], pts[cand["ok"], 1], ".", color="yellowgreen", ms=3,
                 label="corridor sections (ok)", zorder=5)
-    for h in hidden:
-        for part in h.obstacle.convex_parts():
-            ax.add_patch(Polygon(footprint(part), closed=True, fc="tab:red", ec="darkred",
-                                 alpha=0.85, zorder=6))
-        x, y = h.obstacle.x, h.obstacle.y
-        ax.annotate(f"{h.kind} (leg {h.leg})", (x, y), textcoords="offset points",
-                    xytext=(6, -12), fontsize=8, color="darkred", weight="bold", zorder=7)
-    ax.plot([], [], "s", color="tab:red", label="hidden obstacles")
-    ax.legend(loc="upper left", fontsize=7, framealpha=0.9)
+    plot_hidden(ax, hidden, reference=dense)
     ax.set_title(f"seed {args.seed}: {info['n_placed']}/{info['n_legs']} hidden obstacles",
                  fontsize=9)
     if args.out:
