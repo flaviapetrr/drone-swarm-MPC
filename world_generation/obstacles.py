@@ -25,9 +25,14 @@ def parts_aabb(parts):
 
 
 def to_plain(value):
-    """Convert numpy arrays/scalars to plain Python lists/floats (JSON-ready)."""
+    """Convert numpy arrays/scalars to plain Python lists/floats (JSON-ready).
+
+    Python bools, ints and strings are kept as they are (counts, flags).
+    """
     if isinstance(value, np.ndarray):
         return value.tolist()
+    if isinstance(value, (bool, int, str)):
+        return value
     return float(value)
 
 
@@ -266,8 +271,239 @@ class Hoop(Obstacle):
         return parts
 
 
+# ---------------------------------------------------------------- hidden corridor obstacles
+
+class CorridorObstacle(Obstacle):
+    """Base class of the obstacles placed across a corridor (window wall, serpentine, vertical S).
+
+    Local frame, fixed by the anchor (x, y) on the corridor axis at floor level and yaw:
+        u : along the corridor (direction of flight), u = 0 at the anchor
+        v : across the corridor, +v = left (u, v, z right-handed)
+        z : up, z = 0 on the floor
+
+    Top view (yaw = 0, so u = x and v = y):
+
+          v ^      left wall face  (v = +left)
+            |  ===================================
+            |
+     (x, y) o-------------------------------------> u     corridor axis, flight direction
+            |
+            |  ===================================
+                   right wall face (v = -right)
+
+    left, right : distances [m] from the anchor to the corridor wall faces, measured along +v and
+        -v. A part attached to a wall goes `anchor` [m] beyond its face, into the wall, so no slit
+        is left at the junction. anchor must stay below half the wall thickness, so the part never
+        comes out in the neighbouring corridor.
+    Every part is a Box with the corridor's yaw. yaw is about z only, which is enough because
+    the obstacles are aligned with the horizontal direction of the corridor.
+    """
+
+    def _box(self, u0, u1, v0, v1, z0, z1):
+        """Box spanning [u0, u1] x [v0, v1] x [z0, z1] in the local frame [m]."""
+        c, s = np.cos(self.yaw), np.sin(self.yaw)
+        uc, vc = (u0 + u1) / 2, (v0 + v1) / 2
+        center = (self.x + c * uc - s * vc, self.y + s * uc + c * vc, (z0 + z1) / 2)
+        return Box(center=center, size=(u1 - u0, v1 - v0, z1 - z0), yaw=self.yaw)
+
+    def boxes(self):
+        """The parts as Box objects."""
+        raise NotImplementedError
+
+    def convex_parts(self):
+        return [part for box in self.boxes() for part in box.convex_parts()]
+
+    def _check_side(self):
+        if self.left <= 0 or self.right <= 0 or self.anchor < 0:
+            raise ValueError("left and right must be > 0 and anchor >= 0.")
+
+
+class WindowWall(CorridorObstacle):
+    """Wall closing the corridor (full width, floor to `height`) with one rectangular hole.
+
+    Front view, looking along +u (so +v is on the left):
+
+        z ^
+   height |  +---------+-------+-------------+
+          |  |         | above |             |
+          |  |  left   +-------+    right    |
+          |  |  box    | hole  |    box      |
+          |  |         +-------+             |
+          |  |         | below |             |
+        0 +--+---------+-------+-------------+----> -v
+          v = left + anchor               v = -(right + anchor)
+
+    The wall is `thickness` thick along u, centred at u = 0.
+
+    Parameters
+    ----------
+    x, y, yaw : anchor on the corridor axis at floor level [m] and corridor direction [rad]
+    left, right, anchor : wall faces and penetration [m] (see CorridorObstacle)
+    height : float      wall top [m] (the arena ceiling)
+    thickness : float   along u [m]
+    hole_width, hole_height : hole size along v and z [m]
+    hole_offset : float hole centre along v [m] (+ = left of the axis)
+    hole_z : float      hole centre altitude [m]
+    """
+
+    PARAMS = ("x", "y", "yaw", "left", "right", "anchor", "height", "thickness",
+              "hole_width", "hole_height", "hole_offset", "hole_z")
+
+    def __init__(self, x, y, yaw, left, right, anchor, height, thickness,
+                 hole_width, hole_height, hole_offset, hole_z):
+        self.x, self.y, self.yaw = x, y, yaw
+        self.left, self.right, self.anchor = left, right, anchor
+        self.height, self.thickness = height, thickness
+        self.hole_width, self.hole_height = hole_width, hole_height
+        self.hole_offset, self.hole_z = hole_offset, hole_z
+        self._check_side()
+        v_lo, v_hi = self.hole_offset - hole_width / 2, self.hole_offset + hole_width / 2
+        z_lo, z_hi = hole_z - hole_height / 2, hole_z + hole_height / 2
+        if not (-right < v_lo and v_hi < left and 0.0 < z_lo and z_hi < height):
+            raise ValueError("The hole must lie strictly inside the corridor cross-section.")
+
+    def boxes(self):
+        t = self.thickness / 2
+        v_min, v_max = -(self.right + self.anchor), self.left + self.anchor
+        hv_lo = self.hole_offset - self.hole_width / 2
+        hv_hi = self.hole_offset + self.hole_width / 2
+        hz_lo, hz_hi = self.hole_z - self.hole_height / 2, self.hole_z + self.hole_height / 2
+        return [self._box(-t, t, hv_hi, v_max, 0.0, self.height),        # left of the hole
+                self._box(-t, t, v_min, hv_lo, 0.0, self.height),        # right of the hole
+                self._box(-t, t, hv_lo, hv_hi, 0.0, hz_lo),              # below
+                self._box(-t, t, hv_lo, hv_hi, hz_hi, self.height)]      # above
+
+
+class Serpentine(CorridorObstacle):
+    """`count` baffles attached alternately to the left and right corridor walls: a horizontal S.
+
+    Top view (first_left = True, count = 3), flight along +u:
+
+        +v ^   left wall  ====================================
+           |                  ##                     ##
+           |                  ##        (gap)        ##
+           |                  ##          ##         ##
+           |                  ##          ##         ##
+           |                (gap)         ##       (gap)
+           |   right wall ====================================
+           +----------------------------------------------------> u
+                             u_0         u_1        u_2
+
+    Each baffle goes from its own wall (anchor beyond the face) to `gap` [m] from the opposite
+    wall face, so the free gap is exactly `gap` wide (if the faces are where left/right say).
+    Baffle k is centred at u_k = (k - (count - 1)/2) * spacing: the anchor is the middle of the
+    serpentine. Baffles are full height (0 to `height`).
+
+    Parameters
+    ----------
+    x, y, yaw, left, right, anchor : see CorridorObstacle
+    height, thickness : baffle top [m] and size along u [m]
+    gap : float        free gap at the opposite wall [m]
+    spacing : float    distance between consecutive baffles along u [m]
+    count : int        number of baffles
+    first_left : bool  the first baffle (lowest u) is attached to the left wall
+    """
+
+    PARAMS = ("x", "y", "yaw", "left", "right", "anchor", "height", "thickness",
+              "gap", "spacing", "count", "first_left")
+
+    def __init__(self, x, y, yaw, left, right, anchor, height, thickness, gap, spacing,
+                 count, first_left=True):
+        self.x, self.y, self.yaw = x, y, yaw
+        self.left, self.right, self.anchor = left, right, anchor
+        self.height, self.thickness = height, thickness
+        self.gap, self.spacing = gap, spacing
+        self.count, self.first_left = int(count), bool(first_left)
+        self._check_side()
+        if not 0 < gap < left + right:
+            raise ValueError("gap must be > 0 and smaller than the corridor width.")
+        if self.count < 1 or spacing <= thickness:
+            raise ValueError("count must be >= 1 and spacing > thickness.")
+
+    def u_centers(self):
+        """u of each baffle centre [m], shape (count,)."""
+        return (np.arange(self.count) - (self.count - 1) / 2) * self.spacing
+
+    def boxes(self):
+        t = self.thickness / 2
+        out = []
+        for k, u in enumerate(self.u_centers()):
+            if (k % 2 == 0) == self.first_left:   # attached to the left wall
+                v0, v1 = -self.right + self.gap, self.left + self.anchor
+            else:                                  # attached to the right wall
+                v0, v1 = -(self.right + self.anchor), self.left - self.gap
+            out.append(self._box(u - t, u + t, v0, v1, 0.0, self.height))
+        return out
+
+
+class VerticalS(CorridorObstacle):
+    """`count` full-width bars alternating low and high: a vertical S.
+
+    Side view (first_low = True, count = 3), flight along +u:
+
+        z ^  - - - - - - - - - - - - - - - - - - -  height (virtual ceiling: nothing above)
+          |                    ##
+          |                    ##
+          |                    ##  <- high bar: z in [high_bottom, height], pass below
+          |        ##          ##          ##
+          |        ##                      ##   <- low bars: z in [0, low_top], pass above
+          |        ##                      ##
+        0 +--------+-----------+-----------+-----> u
+                  u_0         u_1         u_2
+
+    Bars span the whole corridor width (anchor beyond both faces). Bar k is centred at
+    u_k = (k - (count - 1)/2) * spacing. Above a low bar there is nothing up to the ceiling:
+    the ceiling is virtual (enforced only by the planner/MPC bounds), so the gap above a low bar
+    exists only if the controller respects it.
+
+    Parameters
+    ----------
+    x, y, yaw, left, right, anchor : see CorridorObstacle
+    height : float       arena ceiling [m] (top of the high bars)
+    thickness : float    bar size along u [m]
+    low_top : float      top of the low bars [m]
+    high_bottom : float  bottom of the high bars [m]
+    spacing : float      distance between consecutive bars along u [m]
+    count : int          number of bars
+    first_low : bool     the first bar (lowest u) is a low one
+    """
+
+    PARAMS = ("x", "y", "yaw", "left", "right", "anchor", "height", "thickness",
+              "low_top", "high_bottom", "spacing", "count", "first_low")
+
+    def __init__(self, x, y, yaw, left, right, anchor, height, thickness, low_top, high_bottom,
+                 spacing, count, first_low=True):
+        self.x, self.y, self.yaw = x, y, yaw
+        self.left, self.right, self.anchor = left, right, anchor
+        self.height, self.thickness = height, thickness
+        self.low_top, self.high_bottom = low_top, high_bottom
+        self.spacing, self.count, self.first_low = spacing, int(count), bool(first_low)
+        self._check_side()
+        if not (0 < low_top < height and 0 < high_bottom < height):
+            raise ValueError("low_top and high_bottom must lie in (0, height).")
+        if self.count < 1 or spacing <= thickness:
+            raise ValueError("count must be >= 1 and spacing > thickness.")
+
+    def u_centers(self):
+        """u of each bar centre [m], shape (count,)."""
+        return (np.arange(self.count) - (self.count - 1) / 2) * self.spacing
+
+    def boxes(self):
+        t = self.thickness / 2
+        v_min, v_max = -(self.right + self.anchor), self.left + self.anchor
+        out = []
+        for k, u in enumerate(self.u_centers()):
+            if (k % 2 == 0) == self.first_low:
+                z0, z1 = 0.0, self.low_top
+            else:
+                z0, z1 = self.high_bottom, self.height
+            out.append(self._box(u - t, u + t, v_min, v_max, z0, z1))
+        return out
+
+
 # Class name -> class, used to rebuild obstacles from their dictionaries
-OBSTACLE_TYPES = {"Box": Box, "Wall": Wall, "Hoop": Hoop}
+OBSTACLE_TYPES = {"Box": Box, "Wall": Wall, "Hoop": Hoop, "WindowWall": WindowWall,
+                  "Serpentine": Serpentine, "VerticalS": VerticalS}
 
 
 def obstacle_from_dict(data):

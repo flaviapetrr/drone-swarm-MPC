@@ -71,6 +71,26 @@ WALL_THICKNESS = 0.2          # [m] used by hand-made scenes
 HOOP_THICKNESS = 0.10         # kept for the future waypoint objects
 HOOP_DEPTH = 0.10
 
+# --- hidden corridor obstacles (unknown to the global planner) ---
+# TODO team: placeholders, openings sized for ONE drone (R_DRONE + DELTA = 0.215 m) for now.
+# Frame of every hidden obstacle: u along the corridor, v across it (+v = left), z up.
+HIDDEN_THICKNESS = 0.10       # [m] along u: window wall, baffles, bars
+HIDDEN_ANCHOR = 0.05          # [m] penetration beyond the corridor wall face (no slit at the junction)
+WINDOW_HOLE_SIZE = (1.0, 1.0) # [m] (width along v, height along z)
+SERPENTINE_COUNT = 3          # baffles, alternating left / right
+SERPENTINE_GAP = 1.0          # [m] free gap left by each baffle at the opposite wall
+SERPENTINE_SPACING = 1.5      # [m] between consecutive baffles along u
+VERTICAL_S_COUNT = 3          # full-width bars, alternating low / high
+VERTICAL_S_LOW_TOP = 2.2      # [m] low bars: z in [0, LOW_TOP]   (pass above, up to the virtual ceiling)
+VERTICAL_S_HIGH_BOTTOM = 1.6  # [m] high bars: z in [HIGH_BOTTOM, ceiling]   (pass below)
+VERTICAL_S_SPACING = 1.5      # [m] between consecutive bars along u
+# placement along the reference trajectory (at most one hidden obstacle per leg)
+HIDDEN_DS = 0.05              # [m] arc-length sampling step of the trajectory
+HIDDEN_APPROACH = 3.0         # [m] trajectory length between leaving a clearing and the obstacle (room to react)
+HIDDEN_WP_MARGIN = 0.5        # [m] extra xy distance from every clearing (beyond WP_CLEAR)
+HIDDEN_WIDTH_TOL = 0.3        # [m] accepted cross-section width: up to a straight corridor's + this
+HIDDEN_MAX_TURN = np.radians(25.0)  # [rad] max heading change of the trajectory over an obstacle footprint
+
 # --- checks ---
 CHECK_STEP = 0.05             # [m] segment sampling step
 SOLVABILITY_VOXEL = 0.2       # [m]

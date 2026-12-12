@@ -13,7 +13,7 @@ Run from the repo root:
 In your own code:
     from world_generation.scenes import corridor_window
     from planning.trajectory import fit_trajectory
-    world, hidden = corridor_window()                    # known map, hidden boxes
+    world, hidden = corridor_window()                    # known map, [WindowWall]
     traj, _ = fit_trajectory(world, world.via_points())  # straight reference
 """
 
@@ -192,7 +192,7 @@ if __name__ == "__main__":
 
     world, hidden = corridor_window()
     traj, _ = fit_trajectory(world, world.via_points())
-    print(f"{world.name}: {len(world.obstacles)} known boxes, {len(hidden)} hidden boxes, "
+    print(f"{world.name}: {len(world.obstacles)} known boxes, {len(hidden)} hidden obstacle(s), "
           f"reference T = {traj.T:.1f} s")
 
     if args.pybullet:
