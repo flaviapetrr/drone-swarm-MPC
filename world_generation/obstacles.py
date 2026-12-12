@@ -291,10 +291,12 @@ class CorridorObstacle(Obstacle):
             |  ===================================
                    right wall face (v = -right)
 
-    left, right : distances [m] from the anchor to the corridor wall faces, measured along +v and
+    left, right : distances [m] from the u axis to the corridor wall faces, measured along +v and
         -v. A part attached to a wall goes `anchor` [m] beyond its face, into the wall, so no slit
         is left at the junction. anchor must stay below half the wall thickness, so the part never
-        comes out in the neighbouring corridor.
+        comes out in the neighbouring corridor. Obstacles made of several parts along u
+        (Serpentine, VerticalS) take one value per part, measured at that part's u, because the
+        corridor width may change slightly between parts; a scalar is used for every part.
     Every part is a Box with the corridor's yaw. yaw is about z only, which is enough because
     the obstacles are aligned with the horizontal direction of the corridor.
     """
@@ -314,8 +316,18 @@ class CorridorObstacle(Obstacle):
         return [part for box in self.boxes() for part in box.convex_parts()]
 
     def _check_side(self):
-        if self.left <= 0 or self.right <= 0 or self.anchor < 0:
+        if np.any(np.asarray(self.left) <= 0) or np.any(np.asarray(self.right) <= 0) \
+                or self.anchor < 0:
             raise ValueError("left and right must be > 0 and anchor >= 0.")
+
+    def _per_part(self, value):
+        """value as a (count,) float array: one entry per part (a scalar is repeated)."""
+        arr = np.asarray(value, dtype=float)
+        if arr.ndim == 0:
+            return np.full(self.count, float(arr))
+        if arr.shape != (self.count,):
+            raise ValueError(f"Expected a scalar or {self.count} values, got shape {arr.shape}.")
+        return arr.copy()
 
 
 class WindowWall(CorridorObstacle):
@@ -396,7 +408,8 @@ class Serpentine(CorridorObstacle):
 
     Parameters
     ----------
-    x, y, yaw, left, right, anchor : see CorridorObstacle
+    x, y, yaw, anchor : see CorridorObstacle
+    left, right : float or (count,)  wall faces at each baffle [m] (see CorridorObstacle)
     height, thickness : baffle top [m] and size along u [m]
     gap : float        free gap at the opposite wall [m]
     spacing : float    distance between consecutive baffles along u [m]
@@ -410,12 +423,12 @@ class Serpentine(CorridorObstacle):
     def __init__(self, x, y, yaw, left, right, anchor, height, thickness, gap, spacing,
                  count, first_left=True):
         self.x, self.y, self.yaw = x, y, yaw
-        self.left, self.right, self.anchor = left, right, anchor
+        self.count, self.first_left = int(count), bool(first_left)
+        self.left, self.right, self.anchor = self._per_part(left), self._per_part(right), anchor
         self.height, self.thickness = height, thickness
         self.gap, self.spacing = gap, spacing
-        self.count, self.first_left = int(count), bool(first_left)
         self._check_side()
-        if not 0 < gap < left + right:
+        if not (gap > 0 and np.all(gap < self.left + self.right)):
             raise ValueError("gap must be > 0 and smaller than the corridor width.")
         if self.count < 1 or spacing <= thickness:
             raise ValueError("count must be >= 1 and spacing > thickness.")
@@ -424,14 +437,24 @@ class Serpentine(CorridorObstacle):
         """u of each baffle centre [m], shape (count,)."""
         return (np.arange(self.count) - (self.count - 1) / 2) * self.spacing
 
+    def attached_left(self):
+        """(count,) bool: baffle k is attached to the left wall."""
+        return (np.arange(self.count) % 2 == 0) == self.first_left
+
+    def gap_centers_v(self):
+        """v of the centre of each baffle's gap [m], shape (count,)."""
+        return np.where(self.attached_left(), -self.right + self.gap / 2,
+                        self.left - self.gap / 2)
+
     def boxes(self):
         t = self.thickness / 2
         out = []
-        for k, u in enumerate(self.u_centers()):
-            if (k % 2 == 0) == self.first_left:   # attached to the left wall
-                v0, v1 = -self.right + self.gap, self.left + self.anchor
-            else:                                  # attached to the right wall
-                v0, v1 = -(self.right + self.anchor), self.left - self.gap
+        for k, (u, on_left) in enumerate(zip(self.u_centers(), self.attached_left())):
+            left, right = self.left[k], self.right[k]
+            if on_left:
+                v0, v1 = -right + self.gap, left + self.anchor
+            else:
+                v0, v1 = -(right + self.anchor), left - self.gap
             out.append(self._box(u - t, u + t, v0, v1, 0.0, self.height))
         return out
 
@@ -458,7 +481,8 @@ class VerticalS(CorridorObstacle):
 
     Parameters
     ----------
-    x, y, yaw, left, right, anchor : see CorridorObstacle
+    x, y, yaw, anchor : see CorridorObstacle
+    left, right : float or (count,)  wall faces at each bar [m] (see CorridorObstacle)
     height : float       arena ceiling [m] (top of the high bars)
     thickness : float    bar size along u [m]
     low_top : float      top of the low bars [m]
@@ -474,10 +498,10 @@ class VerticalS(CorridorObstacle):
     def __init__(self, x, y, yaw, left, right, anchor, height, thickness, low_top, high_bottom,
                  spacing, count, first_low=True):
         self.x, self.y, self.yaw = x, y, yaw
-        self.left, self.right, self.anchor = left, right, anchor
+        self.spacing, self.count, self.first_low = spacing, int(count), bool(first_low)
+        self.left, self.right, self.anchor = self._per_part(left), self._per_part(right), anchor
         self.height, self.thickness = height, thickness
         self.low_top, self.high_bottom = low_top, high_bottom
-        self.spacing, self.count, self.first_low = spacing, int(count), bool(first_low)
         self._check_side()
         if not (0 < low_top < height and 0 < high_bottom < height):
             raise ValueError("low_top and high_bottom must lie in (0, height).")
@@ -488,15 +512,21 @@ class VerticalS(CorridorObstacle):
         """u of each bar centre [m], shape (count,)."""
         return (np.arange(self.count) - (self.count - 1) / 2) * self.spacing
 
+    def is_low(self):
+        """(count,) bool: bar k is a low one."""
+        return (np.arange(self.count) % 2 == 0) == self.first_low
+
+    def gap_centers_z(self):
+        """z of the centre of each bar's gap [m], shape (count,): above a low bar (up to the
+        ceiling), below a high bar (down to the floor)."""
+        return np.where(self.is_low(), (self.low_top + self.height) / 2, self.high_bottom / 2)
+
     def boxes(self):
         t = self.thickness / 2
-        v_min, v_max = -(self.right + self.anchor), self.left + self.anchor
         out = []
-        for k, u in enumerate(self.u_centers()):
-            if (k % 2 == 0) == self.first_low:
-                z0, z1 = 0.0, self.low_top
-            else:
-                z0, z1 = self.high_bottom, self.height
+        for k, (u, low) in enumerate(zip(self.u_centers(), self.is_low())):
+            v_min, v_max = -(self.right[k] + self.anchor), self.left[k] + self.anchor
+            z0, z1 = (0.0, self.low_top) if low else (self.high_bottom, self.height)
             out.append(self._box(u - t, u + t, v_min, v_max, z0, z1))
         return out
 

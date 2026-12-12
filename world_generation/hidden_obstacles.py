@@ -28,23 +28,49 @@ For an obstacle of footprint length L, centred at sample s, the anchor is valid 
   (time to detect and react; the clearing is free space where the drone already sees ahead,
   so it counts; this stretch need not be straight).
 
+Step 2: placement (place_hidden_obstacles). For each leg, the obstacle type is drawn at random
+among those with a valid anchor (serpentine and vertical S with 3 parts if they fit, else with
+SHORT_S_COUNT parts); the anchor is drawn at random among the valid ones. The obstacle is built
+in the frame of the trajectory at the anchor (u = heading, v = left, origin on the reference),
+with left/right measured on the known walls at the u of each part, and its free parameters are
+fitted to the reference:
+- window: hole on the side of the corridor with more room, at an altitude at least
+  hole_height/2 - PASS_RADIUS + HIDDEN_BLOCK_MARGIN away from the reference (random above/below);
+- serpentine: first baffle attached to the wall nearer to the reference. It always blocks it:
+  the reference keeps OBSTACLE_INFLATION from the walls, so the far end of that baffle
+  (SERPENTINE_GAP from the other wall) is past the reference;
+- vertical S: first bar low if the reference is below the middle of [high_bottom, low_top].
+Then three checks, all with PASS_RADIUS; a failure tries another anchor:
+1. blocks: the reference trajectory comes closer than PASS_RADIUS to the obstacle;
+2. passage: an explicit path is collision-free with the known and hidden obstacles together
+   (is_segment_free, so this is a proof, not an estimate): it leaves the reference
+   HIDDEN_PASS_LEAD before the footprint, goes through the centre of every opening (hole or gap)
+   crossing each part perpendicularly, and rejoins the reference HIDDEN_PASS_LEAD after it;
+3. anchored: the end of every part that is attached to a wall lies inside a known wall, and no
+   part enters a clearing.
+A leg where nothing passes gets no obstacle (the world is accepted anyway).
+
 Units: metres and radians. Frame: world frame (x forward, y left, z up).
 """
+
+from collections import Counter
+from dataclasses import dataclass
 
 import numpy as np
 
 from world_generation import world_config as cfg
-from world_generation.geometry import in_bounds
+from world_generation.geometry import ObstacleSet, in_bounds, is_segment_free
+from world_generation.obstacles import Serpentine, VerticalS, WindowWall, obstacle_from_dict
 
 _TRACE_ITERS = 64     # max sphere-tracing steps per ray
 _TRACE_EPS = 1e-4     # [m] a ray has hit a surface when the distance falls below this
 
 
-def arc_length_resample(points, ds):
+def arc_length_resample(points, ds, times=None):
     """Resample a densely sampled curve (n, 3) every ds [m] of arc length.
 
-    Returns s (m,) and positions (m, 3). Repeated points (the trajectory is at rest at start
-    and goal) are dropped first.
+    Returns s (m,) and positions (m, 3), plus the times (m,) if `times` (n,) is given.
+    Repeated points (the trajectory is at rest at start and goal) are dropped first.
     """
     points = np.asarray(points, dtype=float)
     seg = np.linalg.norm(np.diff(points, axis=0), axis=1)
@@ -52,7 +78,10 @@ def arc_length_resample(points, ds):
     points = points[keep]
     s_raw = np.concatenate([[0.0], np.cumsum(seg[seg > 1e-12])])
     s = np.append(np.arange(0.0, s_raw[-1], ds), s_raw[-1])
-    return s, np.column_stack([np.interp(s, s_raw, points[:, k]) for k in range(3)])
+    pos = np.column_stack([np.interp(s, s_raw, points[:, k]) for k in range(3)])
+    if times is None:
+        return s, pos
+    return s, pos, np.interp(s, s_raw, np.asarray(times, dtype=float)[keep])
 
 
 def corridor_cross_section(obs, bounds, points, normals, max_range):
@@ -152,16 +181,31 @@ def sample_candidates(world, s, points, p=None):
             "walled": walled, "narrow": narrow, "ok": ok}
 
 
-def footprint_length(kind, p):
-    """Length [m] of a hidden obstacle along the corridor, from the config parameters."""
-    t = p["HIDDEN_THICKNESS"]
+KINDS = ("window", "serpentine", "vertical_s")
+
+
+def variants(kind, p):
+    """(count, spacing) options of a hidden obstacle type, in order of preference.
+
+    The window has one part. Serpentine and vertical S use their full configuration if it fits,
+    else the short one (SHORT_S_COUNT parts, SHORT_S_SPACING apart).
+    """
     if kind == "window":
-        return t
+        return [(1, 0.0)]
     if kind == "serpentine":
-        return (p["SERPENTINE_COUNT"] - 1) * p["SERPENTINE_SPACING"] + t
-    if kind == "vertical_s":
-        return (p["VERTICAL_S_COUNT"] - 1) * p["VERTICAL_S_SPACING"] + t
-    raise ValueError(f"Unknown hidden obstacle kind '{kind}'.")
+        full = (p["SERPENTINE_COUNT"], p["SERPENTINE_SPACING"])
+    elif kind == "vertical_s":
+        full = (p["VERTICAL_S_COUNT"], p["VERTICAL_S_SPACING"])
+    else:
+        raise ValueError(f"Unknown hidden obstacle kind '{kind}'.")
+    return [full, (p["SHORT_S_COUNT"], p["SHORT_S_SPACING"])]
+
+
+def footprint_length(kind, p, count=None, spacing=None):
+    """Length [m] of a hidden obstacle along the corridor (default: its full configuration)."""
+    if count is None:
+        count, spacing = variants(kind, p)[0]
+    return (count - 1) * spacing + p["HIDDEN_THICKNESS"]
 
 
 def valid_anchors(cand, length, p):
@@ -195,54 +239,301 @@ def valid_anchors(cand, length, p):
     return inside & approach & straight
 
 
+# ---------------------------------------------------------------- step 2: placement
+
+@dataclass
+class HiddenObstacle:
+    """A placed hidden obstacle and where it blocks the reference.
+
+    kind : "window", "serpentine" or "vertical_s"
+    obstacle : WindowWall, Serpentine or VerticalS (convex_parts(), aabb(), to_dict())
+    leg : index of the leg it is on (0 = start -> first waypoint)
+    s : arc length of its anchor along the reference [m]
+    t_in, t_out : time interval [s] during which the reference is closer than PASS_RADIUS to it
+    """
+
+    kind: str
+    obstacle: object
+    leg: int
+    s: float
+    t_in: float
+    t_out: float
+
+    def to_dict(self):
+        return {"kind": self.kind, "obstacle": self.obstacle.to_dict(), "leg": int(self.leg),
+                "s": float(self.s), "t_in": float(self.t_in), "t_out": float(self.t_out)}
+
+    @classmethod
+    def from_dict(cls, data):
+        return cls(kind=data["kind"], obstacle=obstacle_from_dict(data["obstacle"]),
+                   leg=data["leg"], s=data["s"], t_in=data["t_in"], t_out=data["t_out"])
+
+
+def _frame(heading):
+    """Unit vectors (3,) along the flight direction (u) and to its left (v)."""
+    c, s = np.cos(heading), np.sin(heading)
+    return np.array([c, s, 0.0]), np.array([-s, c, 0.0])
+
+
+def _measure_parts(obs, bounds, origin, heading, u_parts, p):
+    """left, right (count,) [m] at each part, measured on the known walls from the u axis
+    through origin; None if a point is not free, a side has no wall or the section is too wide."""
+    u_hat, v_hat = _frame(heading)
+    pts = origin + np.outer(u_parts, u_hat)
+    if np.any(obs.distance_lb(pts) <= 0):
+        return None
+    w_max = max_section_width(p)
+    left, right = corridor_cross_section(obs, bounds, pts, np.tile(v_hat, (len(pts), 1)), w_max)
+    if not (np.all(np.isfinite(left) & np.isfinite(right)) and np.all(left + right <= w_max)):
+        return None
+    return left, right
+
+
+def _build(kind, count, spacing, origin, heading, left, right, ceiling, p, rng):
+    """The obstacle with its free parameters fitted to the reference (module docstring), or
+    None if the window hole does not fit."""
+    common = dict(x=float(origin[0]), y=float(origin[1]),
+                  yaw=float(np.arctan2(np.sin(heading), np.cos(heading))),
+                  anchor=p["HIDDEN_ANCHOR"], height=float(ceiling),
+                  thickness=p["HIDDEN_THICKNESS"])
+    z_ref = origin[2]
+    if kind == "window":
+        w, h = p["WINDOW_HOLE_SIZE"]
+        frame = p["WINDOW_FRAME"]
+        l, r = float(left[0]), float(right[0])
+        v_lo, v_hi = -r + frame + w / 2, l - frame - w / 2
+        if v_lo > v_hi:
+            return None
+        v = v_hi if l >= r else v_lo                     # side with more room
+        # hole altitude: the reference must not fit through it vertically
+        dz = h / 2 - p["PASS_RADIUS"] + p["HIDDEN_BLOCK_MARGIN"]
+        z_lo, z_hi = frame + h / 2, ceiling - frame - h / 2
+        ranges = [(a, b) for a, b in ((z_lo, min(z_hi, z_ref - dz)), (max(z_lo, z_ref + dz), z_hi))
+                  if a <= b]
+        if not ranges:
+            return None
+        a, b = ranges[rng.integers(len(ranges))]
+        return WindowWall(left=l, right=r, hole_width=w, hole_height=h, hole_offset=float(v),
+                          hole_z=float(rng.uniform(a, b)), **common)
+    if kind == "serpentine":
+        # first baffle on the wall nearer to the reference: it always blocks it
+        return Serpentine(left=left, right=right, gap=p["SERPENTINE_GAP"], spacing=spacing,
+                          count=count, first_left=bool(left[0] <= right[0]), **common)
+    low, high = p["VERTICAL_S_LOW_TOP"], p["VERTICAL_S_HIGH_BOTTOM"]
+    return VerticalS(left=left, right=right, low_top=low, high_bottom=high, spacing=spacing,
+                     count=count, first_low=bool(z_ref < (low + high) / 2), **common)
+
+
+def _openings(ob):
+    """(u, v, z) of the centre of every opening, one per part, in the obstacle frame [m]."""
+    if isinstance(ob, WindowWall):
+        return [(0.0, ob.hole_offset, ob.hole_z)]
+    z_ref = None
+    if isinstance(ob, Serpentine):
+        return [(u, v, z_ref) for u, v in zip(ob.u_centers(), ob.gap_centers_v())]
+    return [(u, 0.0, z) for u, z in zip(ob.u_centers(), ob.gap_centers_z())]
+
+
+def _wall_ends(ob):
+    """(u, v, z) points [m] in the obstacle frame, halfway into the penetration of every part
+    end that is attached to a wall: they must lie inside a known wall."""
+    a = ob.anchor / 2
+    if isinstance(ob, WindowWall):
+        return [(0.0, ob.left + a, ob.height / 2), (0.0, -(ob.right + a), ob.height / 2)]
+    if isinstance(ob, Serpentine):
+        return [(u, (l + a) if on_left else -(r + a), ob.height / 2)
+                for u, l, r, on_left in zip(ob.u_centers(), ob.left, ob.right, ob.attached_left())]
+    out = []
+    for u, l, r, low in zip(ob.u_centers(), ob.left, ob.right, ob.is_low()):
+        z = ob.low_top / 2 if low else (ob.high_bottom + ob.height) / 2
+        out += [(u, l + a, z), (u, -(r + a), z)]
+    return out
+
+
+def _to_world(origin, heading, uvz):
+    """Obstacle-frame points (k, 3) = (u, v, z) -> world points (k, 3)."""
+    u_hat, v_hat = _frame(heading)
+    uvz = np.atleast_2d(np.asarray(uvz, dtype=float))
+    xy = origin[:2] + uvz[:, :1] * u_hat[:2] + uvz[:, 1:2] * v_hat[:2]
+    return np.column_stack([xy, uvz[:, 2]])
+
+
+def _local_parts(obs, lo, hi):
+    """Known ConvexParts whose AABB intersects the box [lo, hi]."""
+    return [part for part in obs.parts
+            if np.all(part.aabb_max >= lo) and np.all(part.aabb_min <= hi)]
+
+
+def _try_anchor(world, cand, tt, i, kind, count, spacing, placed, p, rng):
+    """Build and check one obstacle at sample i. Returns a HiddenObstacle or a failure reason."""
+    s, pts = cand["s"], cand["points"]
+    origin, heading = pts[i], cand["heading"][i]
+    obs = world.obstacle_set()
+    ceiling = world.bounds[1, 2]
+    rad = p["PASS_RADIUS"]
+    length = footprint_length(kind, p, count, spacing)
+    u_parts = (np.arange(count) - (count - 1) / 2) * spacing
+
+    measured = _measure_parts(obs, world.bounds, origin, heading, u_parts, p)
+    if measured is None:
+        return "section"
+    ob = _build(kind, count, spacing, origin, heading, *measured, ceiling, p, rng)
+    if ob is None:
+        return "hole_does_not_fit"
+    parts = ob.convex_parts()
+
+    # 1. blocks the reference, and only around the anchor
+    d = ObstacleSet(parts).distance_lb(pts)
+    hit = d < rad
+    if not hit.any():
+        return "not_blocking"
+    near = np.abs(s - s[i]) <= length / 2 + p["HIDDEN_PASS_LEAD"]
+    if np.any(hit & ~near):
+        return "hits_reference_elsewhere"
+
+    # 3. anchored in the known walls, outside every clearing
+    if np.any(obs.distance_lb(_to_world(origin, heading, _wall_ends(ob))) >= 0):
+        return "not_anchored"
+    verts = np.vstack(parts)[:, :2]
+    for wp in world.clearings():
+        if np.min(np.linalg.norm(verts - wp.center[:2], axis=1)) < wp.clear_radius + p["CHECK_STEP"] / 2:
+            return "in_clearing"
+
+    # 2. passage: reference -> through every opening, crossing each part perpendicularly -> reference
+    lead = length / 2 + p["HIDDEN_PASS_LEAD"]
+    before = np.array([np.interp(s[i] - lead, s, pts[:, k]) for k in range(3)])
+    after = np.array([np.interp(s[i] + lead, s, pts[:, k]) for k in range(3)])
+    d_cross = p["HIDDEN_THICKNESS"] / 2 + rad + p["HIDDEN_BLOCK_MARGIN"]
+    path_uvz = []
+    for u, v, z in _openings(ob):
+        z = origin[2] if z is None else z
+        path_uvz += [(u - d_cross, v, z), (u + d_cross, v, z)]
+    path = np.vstack([before, _to_world(origin, heading, path_uvz), after])
+    lo, hi = path.min(axis=0) - rad - 1.0, path.max(axis=0) + rad + 1.0
+    local = _local_parts(obs, lo, hi) + ObstacleSet(parts).parts
+    for other in placed:
+        local += ObstacleSet(other.obstacle.convex_parts()).parts
+    local_set = ObstacleSet(local)
+    if not all(is_segment_free(local_set, world.bounds, rad, a, b, p["CHECK_STEP"])
+               for a, b in zip(path[:-1], path[1:])):
+        return "no_passage"
+
+    return HiddenObstacle(kind=kind, obstacle=ob, leg=int(cand["leg"][i]), s=float(s[i]),
+                          t_in=float(tt[hit].min()), t_out=float(tt[hit].max()))
+
+
+def place_hidden_obstacles(world, times, points, seed=None, p=None):
+    """At most one hidden obstacle per leg along the reference (module docstring).
+
+    world : the known World (its obstacle_set() is only read, never changed).
+    times, points : the reference sampled densely, (n,) [s] and (n, 3) [m], e.g. from
+        Trajectory.sample(); passed as arrays so this module does not import planning.
+    seed : seed of the placement RNG, independent of the world RNG (default world.seed);
+        the stream is default_rng([seed, 1]).
+    p : parameters (default: the world's params, else the config).
+
+    Returns (hidden, info): hidden is a list of HiddenObstacle (in leg order), info has
+    "n_legs", "n_placed" and "failures" (counts per reason, over all tried anchors).
+    """
+    p = p if p is not None else (world.params or cfg.make_params())
+    seed = world.seed if seed is None else seed
+    rng = np.random.default_rng([0 if seed is None else int(seed), 1])
+    s, pts, tt = arc_length_resample(points, p["HIDDEN_DS"], times)
+    cand = sample_candidates(world, s, pts, p)
+    n_legs = len(world.legs())
+
+    anchors = {(kind, c, sp): valid_anchors(cand, footprint_length(kind, p, c, sp), p)
+               for kind in KINDS for c, sp in variants(kind, p)}
+    placed, failures = [], Counter()
+    for leg in range(n_legs):
+        in_leg = cand["leg"] == leg
+        fits = [k for k in KINDS if any(np.any(anchors[(k, c, sp)] & in_leg)
+                                        for c, sp in variants(k, p))]
+        if not fits:
+            failures["leg_without_room"] += 1
+            continue
+        result = None
+        for kind in rng.permutation(fits):
+            kind = str(kind)
+            for c, sp in variants(kind, p):
+                idx = np.flatnonzero(anchors[(kind, c, sp)] & in_leg)
+                for i in rng.permutation(idx)[:p["HIDDEN_MAX_ATTEMPTS"]]:
+                    out = _try_anchor(world, cand, tt, i, kind, c, sp, placed, p, rng)
+                    if isinstance(out, str):
+                        failures[out] += 1
+                    else:
+                        result = out
+                        break
+                if result is not None:
+                    break
+            if result is not None:
+                break
+        if result is None:
+            failures["leg_all_failed"] += 1
+        else:
+            placed.append(result)
+    return placed, {"n_legs": n_legs, "n_placed": len(placed), "failures": dict(failures)}
+
+
 if __name__ == "__main__":
     import argparse
     import os
+    import random
 
     import matplotlib.pyplot as plt
+    from matplotlib.patches import Polygon
 
-    from planning.trajectory import Trajectory
+    from planning.rrt_star import plan_route
+    from planning.trajectory import Trajectory, fit_trajectory
     from world_generation.generators import generate_corridor_world
-    from world_generation.plot_world import plot_topdown
+    from world_generation.plot_world import footprint, plot_topdown
 
-    parser = argparse.ArgumentParser(description="Plot where hidden obstacles may go (step 1).")
+    parser = argparse.ArgumentParser(description="Place the hidden obstacles of a world and plot them.")
     parser.add_argument("--seed", type=int, default=0, help="world seed")
     parser.add_argument("--traj", default=None,
-                        help="trajectory .npz (default planning/trajectories/seed_<seed>.npz)")
+                        help="trajectory .npz (default planning/trajectories/seed_<seed>.npz if it "
+                             "exists, else the route is planned with random.seed(0))")
+    parser.add_argument("--candidates", action="store_true",
+                        help="also draw the step-1 verdicts along the trajectory")
     parser.add_argument("--out", default=None, help="save the figure here instead of showing it")
     args = parser.parse_args()
 
-    traj_path = args.traj or os.path.join("planning", "trajectories", f"seed_{args.seed}.npz")
     world = generate_corridor_world(args.seed)
-    traj = Trajectory.load(traj_path)
+    traj_path = args.traj or os.path.join("planning", "trajectories", f"seed_{args.seed}.npz")
+    if os.path.exists(traj_path):
+        traj = Trajectory.load(traj_path)
+    else:
+        random.seed(0)
+        traj, _ = fit_trajectory(world, plan_route(world)[0])
     p = world.params
-    _, dense, _, _ = traj.sample()
-    s, pts = arc_length_resample(dense, p["HIDDEN_DS"])
-    cand = sample_candidates(world, s, pts, p)
+    t_dense, dense, _, _ = traj.sample()
+    hidden, info = place_hidden_obstacles(world, t_dense, dense)
+
+    for h in hidden:
+        ob = h.obstacle
+        extra = f", {ob.count} parts" if h.kind != "window" else ""
+        print(f"leg {h.leg}: {h.kind}{extra} at s = {h.s:.1f} m, blocks the reference for "
+              f"t in [{h.t_in:.1f}, {h.t_out:.1f}] s")
+    print(f"{info['n_placed']}/{info['n_legs']} legs with an obstacle; failures {info['failures']}")
 
     ax = plot_topdown(world)
-    ax.plot(pts[:, 0], pts[:, 1], "-", color="0.3", lw=1)
-    rest = ~cand["near_clearing"]
-    groups = [("near a clearing", cand["near_clearing"], "tab:orange"),
-              ("no wall on a side", rest & ~cand["walled"], "tab:purple"),
-              ("section too wide (junction / room)", rest & cand["walled"] & ~cand["narrow"],
-               "tab:blue"),
-              ("ok (corridor)", cand["ok"], "yellowgreen")]
-    for label, mask, color in groups:
-        ax.plot(pts[mask, 0], pts[mask, 1], ".", color=color, ms=3, label=label, zorder=5)
-    for kind, color, size in (("window", "tab:green", 5), ("serpentine", "darkgreen", 8)):
-        length = footprint_length(kind, p)
-        mask = valid_anchors(cand, length, p)
-        name = "window" if kind == "window" else "serpentine / vertical S"
-        ax.plot(pts[mask, 0], pts[mask, 1], "o", color=color, ms=size, mfc="none",
-                label=f"valid anchors: {name} (L = {length:.1f} m)", zorder=6)
-        per_leg = [float(np.sum(mask & (cand["leg"] == k)) * p["HIDDEN_DS"])
-                   for k in range(len(world.legs()))]
-        print(f"{name:24s} valid anchor length per leg [m]: "
-              + ", ".join(f"{x:.1f}" for x in per_leg))
+    ax.plot(dense[:, 0], dense[:, 1], "-", color="tab:green", lw=1.5, label="reference", zorder=4)
+    if args.candidates:
+        s, pts = arc_length_resample(dense, p["HIDDEN_DS"])
+        cand = sample_candidates(world, s, pts, p)
+        ax.plot(pts[cand["ok"], 0], pts[cand["ok"], 1], ".", color="yellowgreen", ms=3,
+                label="corridor sections (ok)", zorder=5)
+    for h in hidden:
+        for part in h.obstacle.convex_parts():
+            ax.add_patch(Polygon(footprint(part), closed=True, fc="tab:red", ec="darkred",
+                                 alpha=0.85, zorder=6))
+        x, y = h.obstacle.x, h.obstacle.y
+        ax.annotate(f"{h.kind} (leg {h.leg})", (x, y), textcoords="offset points",
+                    xytext=(6, -12), fontsize=8, color="darkred", weight="bold", zorder=7)
+    ax.plot([], [], "s", color="tab:red", label="hidden obstacles")
     ax.legend(loc="upper left", fontsize=7, framealpha=0.9)
-    ax.set_title(f"seed {args.seed}: where hidden obstacles may go "
-                 f"(approach {p['HIDDEN_APPROACH']:.0f} m)", fontsize=9)
+    ax.set_title(f"seed {args.seed}: {info['n_placed']}/{info['n_legs']} hidden obstacles",
+                 fontsize=9)
     if args.out:
         ax.figure.savefig(args.out, dpi=150, bbox_inches="tight")
         print("saved", args.out)
