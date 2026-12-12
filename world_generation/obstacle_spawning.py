@@ -5,6 +5,8 @@ Run from the repo root:
     python -m world_generation.obstacle_spawning --scene u_trap   # hand-made scene
     python -m world_generation.obstacle_spawning --json f.json    # saved world
     python -m world_generation.obstacle_spawning --seed 0 --hidden   # + hidden obstacles (red)
+    python -m world_generation.obstacle_spawning --seed 0 --hidden --top   # view from above
+    python -m world_generation.obstacle_spawning --seed 0 --hidden --follow   # chase camera
 The demo shows the drones sitting on the ground at their start slots. With --hidden the
 reference trajectory is drawn in green and the camera starts at the first hidden obstacle.
 
@@ -33,6 +35,14 @@ LABEL_COLOR = [0.8, 0.0, 0.0]           # red via point numbers
 CLEARING_SEGMENTS = 48                  # polyline segments per clearing circle
 
 DEMO_DURATION_SEC = 20.0
+TOP_CAMERA_DISTANCE = 32.0              # [m] --top view: far enough to see the whole 36 x 20 m arena
+TOP_CAMERA_PITCH = -60.0                # [deg] --top view: tilted, so the walls show their height
+FOLLOW_CAMERA_DISTANCE = 5.0            # [m] --follow: camera distance behind the moving point
+FOLLOW_CAMERA_PITCH = -40.0             # [deg] --follow: looking down, to see over the corridor walls
+FOLLOW_LOOKAHEAD = 0.5                  # [s] --follow: heading from the point this far ahead
+FOLLOW_YAW_GAIN = 0.05                  # --follow: camera yaw low-pass per update (0..1)
+FOLLOW_UPDATE_STEPS = 4                 # --follow: move the camera every this many control steps
+FOLLOW_MARKER_RADIUS = 0.15             # [m] --follow: yellow ball moving along the reference
 
 
 def spawn_obstacle(client, obstacle, color=OBSTACLE_COLOR):
@@ -157,9 +167,15 @@ if __name__ == "__main__":
     parser.add_argument("--traj", default=None,
                         help="with --hidden: reference .npz (default planning/trajectories/"
                              "seed_<seed>.npz, else planned)")
+    parser.add_argument("--top", action="store_true",
+                        help="camera high above the arena, looking down at the whole world")
+    parser.add_argument("--follow", action="store_true",
+                        help="with --hidden: a camera follows the reference in real time (overrides --top)")
     parser.add_argument("--duration", type=float, default=DEMO_DURATION_SEC, help="[s]")
     args = parser.parse_args()
 
+    if args.follow and not args.hidden:
+        parser.error("--follow needs --hidden (the reference trajectory)")
     world = load_world(args)
     hidden, reference = None, None
     if args.hidden:
@@ -186,7 +202,13 @@ if __name__ == "__main__":
             p.addUserDebugText(f"{h.kind} (leg {h.leg})", [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2,
                                hi[2] + 0.3], [0.6, 0.0, 0.0], textSize=1.5,
                                physicsClientId=env.CLIENT)
-    if hidden:
+    if args.top and not args.follow:
+        # Camera high above the arena centre, tilted down, x to the right
+        centre = world.bounds.mean(axis=0)
+        p.resetDebugVisualizerCamera(cameraDistance=TOP_CAMERA_DISTANCE, cameraYaw=0.0,
+                                     cameraPitch=TOP_CAMERA_PITCH, cameraTargetPosition=[centre[0], centre[1], 0.0],
+                                     physicsClientId=env.CLIENT)
+    elif hidden:
         # Camera on the first hidden obstacle, looking along the flight direction
         ob = hidden[0].obstacle
         p.resetDebugVisualizerCamera(cameraDistance=6.0, cameraYaw=np.degrees(ob.yaw) - 90.0 - 35.0,
@@ -198,10 +220,36 @@ if __name__ == "__main__":
         p.resetDebugVisualizerCamera(cameraDistance=20.0, cameraYaw=-90.0, cameraPitch=-55.0,
                                      cameraTargetPosition=centre, physicsClientId=env.CLIENT)
 
+    if args.follow:
+        # A visual-only yellow ball moves along the reference; the camera chases it from behind
+        marker = p.createMultiBody(
+            baseMass=0.0,
+            baseVisualShapeIndex=p.createVisualShape(p.GEOM_SPHERE, radius=FOLLOW_MARKER_RADIUS,
+                                                     rgbaColor=[1.0, 0.85, 0.0, 1.0],
+                                                     physicsClientId=env.CLIENT),
+            basePosition=reference[0], physicsClientId=env.CLIENT)
+        lead = reference[np.searchsorted(t_ref, np.minimum(t_ref + FOLLOW_LOOKAHEAD, t_ref[-1]))]
+        heading = np.arctan2(lead[:, 1] - reference[:, 1], lead[:, 0] - reference[:, 0])
+        heading[-1] = heading[-2]
+        cam_yaw = heading[0]
+        args.duration = t_ref[-1] + 2.0   # the whole reference, plus a short pause at the goal
+
     # The drones just sit on the ground (zero motor speeds)
     action = np.zeros((len(world.drone_starts), 4))
     start = time.time()
     for i in range(int(args.duration * env.CTRL_FREQ)):
         env.step(action)
+        if args.follow and i % FOLLOW_UPDATE_STEPS == 0:
+            k = min(np.searchsorted(t_ref, i * env.CTRL_TIMESTEP), len(t_ref) - 1)
+            p.resetBasePositionAndOrientation(marker, reference[k], [0, 0, 0, 1],
+                                              physicsClientId=env.CLIENT)
+            # Low-pass on the yaw (shortest way round), so the camera turns smoothly
+            cam_yaw += FOLLOW_YAW_GAIN * np.arctan2(np.sin(heading[k] - cam_yaw),
+                                                    np.cos(heading[k] - cam_yaw))
+            p.resetDebugVisualizerCamera(cameraDistance=FOLLOW_CAMERA_DISTANCE,
+                                         cameraYaw=np.degrees(cam_yaw) - 90.0,
+                                         cameraPitch=FOLLOW_CAMERA_PITCH,
+                                         cameraTargetPosition=reference[k],
+                                         physicsClientId=env.CLIENT)
         sync(i, start, env.CTRL_TIMESTEP)
     env.close()
