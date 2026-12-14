@@ -1,5 +1,4 @@
-from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, astuple
+from dataclasses import dataclass
 
 from src.MPC.DISTRIBUTED.core_rules import apply_core_rules
 from gym_pybullet_drones.control.BaseControl import BaseControl
@@ -9,12 +8,17 @@ import cvxpy as cp
 import numpy as np
 from scipy.linalg import expm
 
+# Max change of the applied formation rotation per path step (~24 Hz control).
+ROTATION_RATE_LIMIT = np.deg2rad(3.0)
+
+# Below this |waypoint - centre| the chord direction is numerically
+# meaningless: the creeping centre swings it wildly, so the arrival freeze
+# keeps the last valid direction instead.
+CHORD_MIN_DIR = 0.15
 
 from src.mpc_template import (
     DynamicsTemplate,
     ControllerTemplate,
-    ConstraintRule,
-    CostRule,
 )
 
 
@@ -89,7 +93,6 @@ class DistributedMPCDynamics(DynamicsTemplate):
         Offset parameters
         """
         self._d = None
-        self._d_tilde = None
 
         """
         State-Position matrix
@@ -108,16 +111,9 @@ class DistributedMPCDynamics(DynamicsTemplate):
         self.P_U = self.build_P_U(H_p, H_u)
 
         """
-        Projected predicition matrices
+        Position projection of the stacked (H_p * 3) prediction vector
         """
-        C_p_stacked = np.kron(np.eye(H_p, dtype=dtype), self.C_p)
-        self.C_p_stacked = C_p_stacked
-        self.P_X_hat = C_p_stacked @ self.P_X
-        self.P_U_hat = C_p_stacked @ self.P_U
-
-    def get_curr_zi(self, x: np.ndarray) -> np.ndarray:
-        assert self._d is not None, "Please set the offset distance with set_offset"
-        return x.reshape(12) - self._d_tilde.reshape(12)
+        self.C_p_stacked = np.kron(np.eye(H_p, dtype=dtype), self.C_p)
 
     def next_x(self, x, u):
         """
@@ -127,29 +123,6 @@ class DistributedMPCDynamics(DynamicsTemplate):
         u - input at k
         """
         return self.A_d @ x + self.B_d @ u
-
-    def next_X_pred_i(self, x, u):
-        """
-        Computes the predicted X matrix (k+1, k+H_u)
-
-        x - state at k
-        u - input at k
-
-        Returns:
-        Matrix X
-        """
-
-        return self.P_X @ x + self.P_U @ u
-
-    def next_Z_vi(self, x, u_stacked):
-        """
-        Computes the predicted offseted state matrix Z (k+1, k+H_u)
-        Note: It fitst computes the new horizon dynamics for the position only
-        """
-
-        predicted_positions = self.C_p_stacked @ self.next_X_pred_i(x, u_stacked)
-
-        return predicted_positions
 
     def predict_neighbour_positions(self, state_j, last_u_j, dynamics_j):
         """Predicted real positions of neighbour j, shape (3*H_p,)."""
@@ -214,9 +187,6 @@ class DistributedDataBundle:
     state: np.ndarray
     previous_u: np.ndarray
     dynamics: DistributedMPCDynamics
-
-    def __iter__(self):
-        return iter(astuple(self))
 
 
 class DistributedMPCController(BaseControl, ControllerTemplate):
@@ -324,10 +294,13 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
         self._u_prev_i = np.zeros(4)
         # Initial state
         self.x0 = cp.Parameter(12)
-        # Target State (position)
-        self.xtarget = cp.Parameter(3)
-
-        # self.neighbor_z_sum = cp.Parameter((3, self.H_p), value=np.zeros((3, self.H_p)))
+        # Shared centre trajectory and the per-step applied formation rotation,
+        # stored as one flat (3, 3*H_p) Parameter (column block 3k:3k+3 = R_k)
+        # so the whole chain is written in one shot. 2-D on purpose: a 3-D
+        # Parameter forces CVXPY's SCIPY canonicalization backend and ~3x the
+        # compile time for identical results.
+        self.centre_path = cp.Parameter((3, self.H_p + 1))
+        self.offset_rotations = cp.Parameter((3, 3 * self.H_p))
 
         """
         Copy the template stuff
@@ -340,7 +313,6 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
         """
 
         self.neighbours: dict[int, DistributedDataBundle] = {}
-        self.n_neighbours = cp.Parameter(nonneg=True, value=0.0)
         self.neighbour_z_sum = cp.Parameter(
             (3, self.H_p), value=np.zeros((3, self.H_p))
         )
@@ -351,12 +323,21 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
             nonneg=True,
             value=0.0,
         )
+        # consensus_scale * (R_k @ offset) folded into a single array Parameter
+        # so vargas_distance_cost stays DPP-compatible and the update is bulk.
+        self.scaled_rotated_offset = cp.Parameter(
+            (3, self.H_p), value=np.zeros((3, self.H_p))
+        )
 
         # Last API thing
         self.reset()
 
     def reset(self):
         super().reset()
+        self._last_direction = None
+        self._last_rotation = np.eye(3)
+        # Accepted-input cache for set_centre_path's dedup guard.
+        self._last_set = None
 
         if hasattr(self, "problem"):
             self.problem = None
@@ -367,18 +348,19 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
         self.neighbours.clear()
         self.neighbour_z_sum.value = np.zeros((3, self.H_p))
         self.neighbour_z_sum_scaled.value = np.zeros((3, self.H_p))
-        self.n_neighbours.value = 0.0
         self.consensus_scale.value = 0.0
+        self.scaled_rotated_offset.value = np.zeros((3, self.H_p))
         self.predicted_positions = None
 
     def computeControlFromState(
         self,
         control_timestep,
         state,
-        target_pos: np.ndarray,
+        centre_path: np.ndarray,
         target_rpy=np.zeros(3),
         target_vel=np.zeros(3),
         target_rpy_rates=np.zeros(3),
+        waypoint: np.ndarray | None = None,
     ):
         assert (
             self.dynamics._d is not None
@@ -387,7 +369,7 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
         # Unpack the state coming from the API
         cur_pos, cur_quat, cur_vel, cur_ang_vel = unpack_state(state)
 
-        # Compute the virtual position
+        # Assemble the 12-D model state [pos, q_xyz, vel, pqr]
         x = np.concatenate(
             [
                 np.asarray(cur_pos, dtype=float).reshape(3),
@@ -398,8 +380,9 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
         )
 
         self.x0.value = x
-        # Set the target
-        self.xtarget.value = target_pos
+        # set_centre_path's dedup guard makes the redundant re-set of an
+        # already-accepted (path, waypoint) a cheap no-op.
+        self.set_centre_path(centre_path, waypoint=waypoint)
 
         return self.stepMPC(
             control_timestep,
@@ -424,18 +407,21 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
         )
         if self.problem.status not in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE):
             raise RuntimeError(f"MPC solve failed: {self.problem.status}")
-        if self.u[:, 0].value is None:
-            raise RuntimeError("MPC solver returned no control solution")
 
-        if self.x.value is None:
+        # Single read of each solution variable, then slice the locals.
+        x_val = self._x.value
+        u_val = self._u.value
+        if u_val is None:
+            raise RuntimeError("MPC solver returned no control solution")
+        if x_val is None:
             raise RuntimeError("MPC solver returned no state prediction")
 
         # Shape: (3, horizon + 1)
-        self.predicted_positions = np.array(self.x.value[0:3, :], copy=True)
+        self.predicted_positions = x_val[0:3, :].copy()
 
-        self._u_prev_i = np.array(self.u[:, 0].value, copy=True)
+        self._u_prev_i = u_val[:, 0].copy()
 
-        return self._preprocessAction(self.u[:, 0].value)
+        return self._preprocessAction(u_val[:, 0])
 
     def _preprocessAction(self, action):
         """Allocate [delta thrust, roll, pitch, yaw] and convert to RPM."""
@@ -470,9 +456,14 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
         return self.H_p
 
     @property
-    def stacked_control(self) -> cp.Variable:
-        """Stack u[:, k] as [u(k), u(k+1), ..., u(k+Hu-1)]"""
-        return cp.hstack([self.u[:, k] for k in range(self.H_u)])
+    def target(self) -> np.ndarray:
+        """Immediate world-frame position reference for this drone."""
+        if self.centre_path.value is None or self.offset_rotations.value is None:
+            raise RuntimeError("Set the centre path before reading the target")
+        return (
+            self.centre_path.value[:, 1]
+            + self.offset_rotations.value[:, 0:3] @ self.offset
+        )
 
     # Named accessors for the various state stuff
     def pos(self, k: int) -> cp.Expression:
@@ -491,24 +482,176 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
         assert distance_vec.shape == (3, 1)
 
         self.dynamics._d = distance_vec
-        self.dynamics._d_tilde = np.vstack([distance_vec, np.zeros((9, 1))])
+
+    @property
+    def offset(self) -> np.ndarray:
+        assert self.dynamics._d is not None, "Please set the offset with set_offset"
+        return self.dynamics._d.reshape(3)
+
+    def _update_scaled_rotated_offset(self):
+        """Fold consensus_scale numerically into the rotated offset parameter."""
+        scale = self.consensus_scale.value
+        offset = self.offset
+        rotations = self.offset_rotations.value.reshape(3, self.H_p, 3)
+        self.scaled_rotated_offset.value = scale * np.einsum(
+            "ahb,b->ah", rotations, offset
+        )
+
+    def set_centre_path(
+        self,
+        centre_path: np.ndarray,
+        waypoint: np.ndarray | None = None,
+        arrival_radius: float = 0.5,
+    ):
+        """Set a shared ``(H_p + 1, 3)`` centre path and its SO(3) rotations.
+
+        When ``waypoint`` (the current leg target) is given and the formation
+        centre is within ``arrival_radius`` of it, the desired rotation for the
+        applied step R_0 is anchored on the leg (chord) direction instead of
+        the blended segment direction, which near a waypoint follows the
+        swarm's residual velocity and would keep the target ring sweeping
+        after arrival.  Re-setting the exact same (path, waypoint) is a no-op:
+        the rotation chain is stateful, and the redundant call a step makes
+        must not advance the rate limiter a second time.
+        """
+        centre_path = np.asarray(centre_path, dtype=float)
+        if centre_path.shape != (self.H_p + 1, 3):
+            raise ValueError(f"centre_path must have shape ({self.H_p + 1}, 3)")
+        if not np.all(np.isfinite(centre_path)):
+            raise ValueError("centre_path must contain only finite values")
+        if waypoint is not None:
+            waypoint = np.asarray(waypoint, dtype=float).reshape(3)
+
+        last_path, last_waypoint = self._last_set if self._last_set is not None else (None, None)
+        if last_path is not None and np.array_equal(centre_path, last_path) and (
+            (waypoint is None) == (last_waypoint is None)
+            and (waypoint is None or np.array_equal(waypoint, last_waypoint))
+        ):
+            return
+
+        # Rotate the formation plane so its normal ez follows the 3D path
+        # direction; zero-length segments reuse the last valid direction. The
+        # applied rotation rate-limits toward the desired one so the target
+        # offset cannot jump between control steps.
+        directions = np.diff(centre_path, axis=0)
+        norms = np.linalg.norm(directions, axis=1)
+        valid = norms > 1e-12
+        # Steps before the first valid segment reuse the direction cached by
+        # the previous call (nan -> identity fallback when there is none).
+        unit = np.full(
+            (self.H_p, 3),
+            np.nan if self._last_direction is None else self._last_direction,
+        )
+        if valid.any():
+            first = int(np.flatnonzero(valid)[0])
+            last = int(np.flatnonzero(valid)[-1])
+            self._last_direction = directions[last] / norms[last]
+            # Forward-fill: every step from the first valid segment onward
+            # uses that segment direction, zero segments inherit the previous.
+            carry = np.maximum.accumulate(np.where(valid, np.arange(self.H_p), first))
+            unit[first:] = directions[carry[first:]] / norms[carry[first:]][:, None]
+        # Arrival freeze (step 0 only, keeping rate limiting intact): inside
+        # the arrival radius the chord direction replaces the blended one.
+        # Near-singular chords (|g - centre| < CHORD_MIN_DIR) are ignored:
+        # the creeping centre swings that direction wildly, so the filled
+        # last-valid direction holds instead. No separate deviation test is
+        # needed - when the blend already points along the chord this is a
+        # no-op.
+        if waypoint is not None:
+            chord = waypoint - centre_path[0]
+            chord_norm = np.linalg.norm(chord)
+            if CHORD_MIN_DIR <= chord_norm <= arrival_radius:
+                unit[0] = chord / chord_norm
+        desired = _directions_to_rotations(unit)
+        rotations = np.empty((3, 3, self.H_p))
+        applied = self._last_rotation
+        for step in range(self.H_p):
+            applied = _rate_limited_rotation(applied, desired[step])
+            rotations[:, :, step] = applied
+        # Persist R_0 (not the chain end R_{H_p-1}) so the target shown to the
+        # drone moves at most cap per control step; the horizon chain still
+        # leads ahead toward the future directions.
+        self._last_rotation = rotations[:, :, 0]
+
+        self.centre_path.value = centre_path.T
+        self.offset_rotations.value = np.moveaxis(rotations, 2, 1).reshape(
+            3, 3 * self.H_p
+        )
+        self._update_scaled_rotated_offset()
+        self._last_set = (centre_path, waypoint)
 
     def update_neighbour_information(self, sliced_graph):
+        if self.offset_rotations.value is None:
+            raise RuntimeError("Set the centre path before updating neighbours")
         self.neighbours = sliced_graph
         n = len(sliced_graph)
-        self.n_neighbours.value = float(n)
+        rotations = self.offset_rotations.value.reshape(3, self.H_p, 3)
         z_sum = np.zeros((3, self.H_p))
         for info in sliced_graph.values():
             p_j = self.dynamics.predict_neighbour_positions(
                 info.state, info.previous_u, info.dynamics
             )
-            z_j = p_j.reshape(self.H_p, 3).T - info.dynamics._d.reshape(
-                3, 1
-            )  # virtual position
-            z_sum += z_j
+            rotated_offset = np.einsum(
+                "ahb,b->ah", rotations, info.dynamics._d.reshape(3)
+            )
+            z_sum += p_j.reshape(self.H_p, 3).T - rotated_offset
         self.neighbour_z_sum.value = z_sum
         self.neighbour_z_sum_scaled.value = z_sum / (n + 1)
         self.consensus_scale.value = n / (n + 1)
+        self._update_scaled_rotated_offset()
+
+
+def _directions_to_rotations(directions: np.ndarray) -> np.ndarray:
+    """Vectorized ez->direction rotations for unit rows; NaN rows -> identity."""
+    out = np.tile(np.eye(3), (len(directions), 1, 1))
+    finite = np.isfinite(directions).all(axis=1)
+    d = directions[finite]
+    if d.size == 0:
+        return out
+    cos_angle = np.clip(d[:, 2], -1.0, 1.0)
+    v = np.cross(np.array([0.0, 0.0, 1.0]), d)
+    v_cross = np.zeros((len(d), 3, 3))
+    v_cross[:, 0, 1], v_cross[:, 0, 2] = -v[:, 2], v[:, 1]
+    v_cross[:, 1, 0], v_cross[:, 1, 2] = v[:, 2], -v[:, 0]
+    v_cross[:, 2, 0], v_cross[:, 2, 1] = -v[:, 1], v[:, 0]
+    denom = np.where(np.abs(1.0 + cos_angle) > 1e-12, 1.0 + cos_angle, 1.0)
+    rot = np.eye(3) + v_cross + np.matmul(v_cross, v_cross) / denom[:, None, None]
+    rot[cos_angle > 1.0 - 1e-9] = np.eye(3)
+    rot[cos_angle < -1.0 + 1e-9] = np.diag([1.0, -1.0, -1.0])
+    out[finite] = rot
+    return out
+
+
+def _rate_limited_rotation(
+    R_applied: np.ndarray, R_desired: np.ndarray
+) -> np.ndarray:
+    """Slerp R_applied toward R_desired along the shortest geodesic, capped at ROTATION_RATE_LIMIT."""
+    R_rel = R_desired @ R_applied.T
+    cos_theta = np.clip((np.trace(R_rel) - 1.0) / 2.0, -1.0, 1.0)
+    theta = np.arccos(cos_theta)
+    if theta <= ROTATION_RATE_LIMIT:
+        return R_desired
+    if theta > np.pi - 1e-7:
+        # Near-180 deg relative rotation: the skew part degenerates, take the
+        # axis as the eigenvector of (R_rel + I) / 2 with eigenvalue 1.
+        _, eigvecs = np.linalg.eigh((R_rel + np.eye(3)) / 2.0)
+        axis = eigvecs[:, -1]
+    else:
+        axis = np.array(
+            [
+                R_rel[2, 1] - R_rel[1, 2],
+                R_rel[0, 2] - R_rel[2, 0],
+                R_rel[1, 0] - R_rel[0, 1],
+            ]
+        )
+        axis /= 2.0 * np.sin(theta)
+    # Rodrigues step of ROTATION_RATE_LIMIT about `axis` (cheaper than scipy).
+    x, y, z = axis
+    K = np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]])
+    step = np.eye(3) + np.sin(ROTATION_RATE_LIMIT) * K + (
+        1.0 - np.cos(ROTATION_RATE_LIMIT)
+    ) * (K @ K)
+    return step @ R_applied
 
 
 def unpack_state(state):

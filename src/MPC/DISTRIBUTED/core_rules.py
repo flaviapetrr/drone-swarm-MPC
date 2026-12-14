@@ -25,7 +25,7 @@ def initial_condition_constraint(
     step: int,
 ):
     """
-    Computes the virual position of the controller (unique constraint)
+    Pins the predicted state at ``step`` to the measured state x0.
     """
     assert ctrl.x0.value.shape == ctrl.x[:, step].shape
     return ctrl.x[:, step] == ctrl.x0
@@ -47,17 +47,22 @@ def distance_cost(
     """
     Error in the formations center to the destination
     """
-    d_i = np.asarray(ctrl.dynamics._d).reshape(3)
-    tgt = ctrl.xtarget + d_i
+    tgt = (
+        ctrl.centre_path[:, step + 1]
+        + ctrl.offset_rotations[:, 3 * step : 3 * step + 3] @ ctrl.offset
+    )
     return weight * cp.sum_squares(ctrl.pos(step + 1) - tgt)
 
 
-def vargas_distance_cost(ctrl, step, lam=0):
-    d_i = np.asarray(ctrl.dynamics._d).reshape(3)
-    z_i = ctrl.pos(step + 1) - d_i
-    # neighbour_z_sum_scaled contains sum_j(z_j) / (n + 1).  Keeping the
-    # scaling in a Parameter value keeps this expression DPP-compatible.
-    error = ctrl.consensus_scale * z_i - ctrl.neighbour_z_sum_scaled[:, step]
+def vargas_distance_cost(ctrl, step, lam=0.8):
+    # consensus_scale is absorbed numerically into scaled_rotated_offset (kept
+    # up to date by the controller), so the only param*variable term is
+    # consensus_scale * pos and the expression stays DPP-compatible.
+    error = (
+        ctrl.consensus_scale * ctrl.pos(step + 1)
+        - ctrl.neighbour_z_sum_scaled[:, step]
+        - ctrl.scaled_rotated_offset[:, step]
+    )
     return lam * cp.sum_squares(error)
 
 
@@ -66,10 +71,7 @@ def vargas_energy_cost(ctrl, step, gamma=300.0, w=(1.0, 1.0, 1.0, 1.0)):
     return gamma * cp.sum_squares(cp.multiply(w, ctrl.u[:, step]))
 
 
-def apply_core_rules(
-    ctrl: "DistributedMPCController",
-    motion_limits: tuple[float, float] | None = None,
-):
+def apply_core_rules(ctrl: "DistributedMPCController"):
     ctrl.add_constraint(initial_condition_constraint, steps=[0])
     ctrl.add_constraint(dynamics_constraint, steps=range(0, ctrl.H_p))
     # Motor bounds only apply over the active control horizon H_u
