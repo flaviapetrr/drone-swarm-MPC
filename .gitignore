@@ -8,7 +8,7 @@ __pycache__/
 
 results/
 gym-pybullet-drones/
-results/
+old/
 
 # Distribution / packaging
 .Python

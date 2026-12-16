@@ -5,6 +5,7 @@ requires-python = ">=3.12"
 dependencies = [
     "casadi>=3.8.2",
     "gym-pybullet-drones",
+    "pyscipopt>=6.3.0",
 ]
 
 [tool.uv.sources]
