@@ -192,6 +192,10 @@ class DistributedDataBundle:
 class DistributedMPCController(BaseControl, ControllerTemplate):
     """MPC controller returning four motor RPMs for one drone."""
 
+    # Assign a list to record (centre_path[0], desired R_0, applied R_0) per
+    # applied set_centre_path call; None (default) records nothing.
+    trace = None
+
     def __init__(
         self,
         drone_model: DroneModel,
@@ -579,6 +583,10 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
         )
         self._update_scaled_rotated_offset()
         self._last_set = (centre_path, waypoint)
+        if self.trace is not None:
+            self.trace.append(
+                (centre_path[0].copy(), desired[0].copy(), rotations[:, :, 0].copy())
+            )
 
     def update_neighbour_information(self, sliced_graph):
         if self.offset_rotations.value is None:

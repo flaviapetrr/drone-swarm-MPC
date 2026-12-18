@@ -1,3 +1,4 @@
+import json
 import os
 import time
 
@@ -19,12 +20,21 @@ from src.MPC.DISTRIBUTED.controller import (
     unpack_state,
 )
 
+from utils import metrics
 from utils.graph_drones import place_drones, radius_graph_dict
 from utils.formation import assign_offsets_to_positions, generate_circle_offsets
 from utils.pybullet_debug import draw_target_markers, draw_waypoints
 from rules.soft_angle import apply as apply_soft_angle
 
-np.random.seed(50)
+# Metrics-harness knobs; SWARM_TRACE=1 by default (set SWARM_TRACE=0 to opt out).
+GUI = os.environ.get("SWARM_GUI", "1") != "0"
+SEED = int(os.environ.get("SWARM_SEED", "50"))
+NUM_DRONES = int(os.environ.get("SWARM_N", "3"))
+WAYPOINT_TOLERANCE = float(os.environ.get("SWARM_TOL", "0.2"))
+OUT_DIR = os.environ.get("SWARM_OUT", "results/")
+TRACE = os.environ.get("SWARM_TRACE", "1") != "0"
+
+np.random.seed(SEED)
 
 
 # IGNORE - Draws points for the future predicitions from MPC
@@ -48,7 +58,6 @@ def draw_prediction_points(client_id, positions, debug_item_ids):
 
 
 DRONE = DroneModel.CF2X
-NUM_DRONES = 3
 SIMULATION_FREQ_HZ = 240
 CONTROL_FREQ_HZ = 24
 DURATION_SEC = 30
@@ -64,7 +73,6 @@ WAYPOINTS = [
 ]
 
 
-WAYPOINT_TOLERANCE = 0.2
 SAFETY_DISTANCE = 0.5
 COMMUNICATION_LIMIT = 10.0
 
@@ -73,7 +81,11 @@ offsets = generate_circle_offsets(NUM_DRONES, radius=1.0)
 if NUM_DRONES == 1:
     offsets = np.zeros((1, 3))
 
-initial_xyzs = place_drones(NUM_DRONES, SAFETY_DISTANCE, box_size=(5.0,5.0,3.0))
+# place_drones uses its own default_rng: np.random.seed alone does NOT make
+# the spawn deterministic, so pass SEED through explicitly.
+initial_xyzs = place_drones(
+    NUM_DRONES, SAFETY_DISTANCE, box_size=(5.0, 5.0, 3.0), seed=SEED
+)
 offsets = assign_offsets_to_positions(initial_xyzs, offsets, WAYPOINTS[0])
 indices_graph = radius_graph_dict(initial_xyzs, COMMUNICATION_LIMIT)
 initial_rpys = np.zeros((NUM_DRONES, 3))
@@ -100,7 +112,7 @@ pairwise_distances = np.linalg.norm(
 )
 assert np.all(pairwise_distances[np.triu_indices(NUM_DRONES, 1)] > SAFETY_DISTANCE)
 
-os.makedirs("results/", exist_ok=True)
+os.makedirs(OUT_DIR, exist_ok=True)
 
 env = OurModel(
     drone_model=DRONE,
@@ -110,9 +122,9 @@ env = OurModel(
     physics=Physics.PYB,
     pyb_freq=SIMULATION_FREQ_HZ,
     ctrl_freq=CONTROL_FREQ_HZ,
-    gui=True,
+    gui=GUI,
     record=False,
-    output_folder="results/",
+    output_folder=OUT_DIR,
     obstacles=False,
     user_debug_gui=False,
 )
@@ -146,7 +158,7 @@ for i in range(NUM_DRONES):
 logger = Logger(
     logging_freq_hz=env.CTRL_FREQ,
     num_drones=NUM_DRONES,
-    output_folder="results/",
+    output_folder=OUT_DIR,
 )
 
 
@@ -174,6 +186,58 @@ def collect_neighbours(
 # Rules
 errors, solve_times = [], []
 n_mpc_solves = 0
+
+# Trace artifacts on exit (SWARM_OUT): distributed_metrics.npz (errors,
+# solve_times, mpc_steps + the trace_npz() keys) and the compact
+# distributed_metrics_summary.json (config, compute() metrics, definitions, ts).
+if TRACE:
+    for controller in controllers:
+        controller.trace = []
+    tr_pos, tr_target, tr_solve = [], [], []
+    tr_wp, tr_wp_index, tr_wall_ms, tr_notes = [], [], [], []
+
+
+def trace_npz():
+    """Stack per-controller traces + per-step records into the extra npz keys.
+
+    Trace entry k pairs with loop step k (set_centre_path runs first each
+    step; a dedup-skip would shift the pairing, which the note below flags).
+    """
+    lens = {"steps": len(tr_pos)}
+    lens.update({f"drone{i}": len(c.trace) for i, c in enumerate(controllers)})
+    K = min(lens.values())
+    if any(v != K for v in lens.values()):
+        tr_notes.append(f"recorder length mismatch {lens}; truncated to K={K}")
+    if K == 0:
+        return {}  # shortcut: no paired steps, fall back to the 3 base keys
+    trace0 = controllers[0].trace
+    return dict(
+        pos=np.stack(tr_pos[:K]),  # (K,N,3) measured, start of step
+        target=np.stack(tr_target[:K]),  # (K,N,3) controller.target after set
+        wp_index=np.array(tr_wp_index[:K], dtype=int),  # (K,)
+        wp=np.stack(tr_wp[:K]),  # (K,3) leg waypoint chased that step
+        c0=np.stack([t[0] for t in trace0[:K]]),  # (K,3) shared path anchor
+        R_app=np.stack([[c.trace[k][2] for c in controllers] for k in range(K)]),
+        R_des=np.stack([t[1] for t in trace0[:K]]),  # (K,3,3) drone-0 only
+        solve_time=np.stack(tr_solve[:K]),  # (K,N) seconds
+        wall=np.asarray(tr_wall_ms[:K], dtype=float),  # (K,) milliseconds
+        offsets=np.array([c.offset for c in controllers]),  # (N,3)
+        meta=json.dumps(
+            dict(
+                version=1,
+                seed=SEED,
+                num_drones=NUM_DRONES,
+                tolerance=WAYPOINT_TOLERANCE,
+                H_p=H_P,
+                gui=GUI,
+                WAYPOINTS=np.asarray(WAYPOINTS, dtype=float).tolist(),
+                errors=[float(e) for e in errors],
+                notes=tr_notes,
+            )
+        ),
+    )
+
+
 try:
     # Reset
     obs, info = env.reset()
@@ -252,6 +316,12 @@ try:
             # direction near the waypoint (controller-side fix, see
             # set_centre_path).
             controller.set_centre_path(centre_path, waypoint=target_pos)
+        if TRACE:
+            tr_wp_index.append(int(waypoint_index))
+            tr_wp.append(np.asarray(target_pos, dtype=float))
+            tr_pos.append(np.array(obs[:, 0:3], dtype=float))
+            tr_target.append(np.array([c.target for c in controllers]))
+            tr_solve.append(np.full(NUM_DRONES, np.nan))
 
         # 1. Gather current 12D states
         neighbour_dict = collect_neighbours(obs, prev_u_array, NUM_DRONES)
@@ -276,6 +346,8 @@ try:
             if _stats is not None and _stats.solve_time is not None:
                 solve_times.append(_stats.solve_time)
                 n_mpc_solves += 1
+                if TRACE:
+                    tr_solve[-1][drone_id] = _stats.solve_time
 
         # Anchor the markers at the leg waypoint, keeping the controller's
         # rotated-offset semantics (target minus its centre-path point).
@@ -292,7 +364,10 @@ try:
             prev_u_array[drone_id, :] = controllers[drone_id]._u_prev_i
 
         # 5. Step environment
+        step_t0 = time.perf_counter()
         obs, _, terminated, truncated, _ = env.step(action_array)
+        if TRACE:
+            tr_wall_ms.append((time.perf_counter() - step_t0) * 1e3)
         formation_position = (
             obs[0, 0:3] if NUM_DRONES == 1 else np.mean(obs[:, 0:3], axis=0)
         )
@@ -319,13 +394,52 @@ try:
             break
 finally:
     env.close()
+    trace = trace_npz() if TRACE else {}
     np.savez(
-        "results/distributed_metrics.npz",
+        os.path.join(OUT_DIR, "distributed_metrics.npz"),
         errors=errors,
         solve_times=solve_times,
         mpc_steps=n_mpc_solves,
+        **trace,
     )
-    if errors:
+    if trace:
+        m = metrics.compute(trace)
+        print(
+            f"\nDISTRIBUTED MPC — METRICS (N={NUM_DRONES}, H_p={H_P}, "
+            f"H_u={H_U}, tol={WAYPOINT_TOLERANCE}, seed={SEED}, K={m['K']} "
+            f"steps, {n_mpc_solves} QP solves, max err "
+            f"{np.max(errors):.3f} m)"
+        )
+        label_w = max(len(r) for r, _ in metrics.ROWS)
+        for label, fn in metrics.ROWS:
+            print(label.ljust(label_w) + str(fn(m)))
+        with open(
+            os.path.join(OUT_DIR, "distributed_metrics_summary.json"), "w"
+        ) as summary_file:
+            json.dump(
+                dict(
+                    timestamp=time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    config=dict(N=NUM_DRONES, H_p=H_P, H_u=H_U,
+                                tol=WAYPOINT_TOLERANCE, seed=SEED,
+                                WAYPOINTS=WAYPOINTS),
+                    definitions=dict(
+                        LEG_SKIP=metrics.LEG_SKIP,
+                        window="K_T = union of leg intervals "
+                               "[a_j+LEG_SKIP, a_{j+1}) from wp_index "
+                               "transitions, tail leg to K; means/maxes over "
+                               "K_T unless named; rho_L per leg length/direct, "
+                               "spawn leg skipped",
+                    ),
+                    metrics={
+                        k: (v.tolist() if isinstance(v, np.ndarray) else v)
+                        for k, v in m.items()
+                        if k not in ("meta", "k_mask")
+                    },
+                ),
+                summary_file,
+                indent=1,
+            )
+    elif errors:
         print(
             f"[distributed] final mean error: {errors[-1]:.3f} m, max error: {np.max(errors):.3f} m, "
             f"mean OSQP solve: {1000 * np.mean(solve_times):.1f} ms, max: {1000 * np.max(solve_times):.1f} ms "
