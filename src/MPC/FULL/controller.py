@@ -194,6 +194,8 @@ class FullMPCController(BaseControl, ControllerTemplate):
         self.x0 = cp.Parameter(12)
         # Target State (position)
         self.xtarget = cp.Parameter(3)
+        # Target State (velocity)
+        self.vtarget = cp.Parameter(3)
 
         """
         Copy the template stuff
@@ -232,6 +234,9 @@ class FullMPCController(BaseControl, ControllerTemplate):
 
         # Set the target
         self.xtarget.value = target_pos
+
+        # Set the target velocity
+        self.vtarget.value = target_vel
 
         return self.stepMPC(
             control_timestep,

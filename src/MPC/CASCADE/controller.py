@@ -87,6 +87,8 @@ class CascadeController(BaseControl, ControllerTemplate):
         self.x0 = cp.Parameter(6)
         # Target State (position)
         self.xtarget = cp.Parameter(3)
+        # Target State (velocity)
+        self.vtarget = cp.Parameter(3)
         # Slack Variables
         self._slacks: dict[str, cp.Variable] = {}
 
@@ -121,6 +123,8 @@ class CascadeController(BaseControl, ControllerTemplate):
         )
 
         self.xtarget.value = target_pos
+
+        self.vtarget.value = target_vel
 
         """
         MPC trajectory planning
