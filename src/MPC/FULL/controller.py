@@ -1,5 +1,7 @@
 from collections.abc import Callable, Iterable, Sequence
 
+from src.mpc_template import DynamicsTemplate
+from src.mpc_template import ControllerTemplate
 from src.MPC.FULL.core_rules import apply_core_rules
 from gym_pybullet_drones.control.BaseControl import BaseControl
 from gym_pybullet_drones.utils.enums import DroneModel
@@ -7,14 +9,6 @@ from gym_pybullet_drones.utils.enums import DroneModel
 import cvxpy as cp
 import numpy as np
 from scipy.linalg import expm
-
-
-from src.mpc_template import (
-    DynamicsTemplate,
-    ControllerTemplate,
-    ConstraintRule,
-    CostRule,
-)
 
 
 class FullMPCDynamics(DynamicsTemplate):
