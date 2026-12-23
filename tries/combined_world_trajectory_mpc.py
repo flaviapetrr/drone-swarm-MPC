@@ -37,6 +37,7 @@ from planning.trajectory import Trajectory
 from rules.basic_target import apply as apply_basic_target
 from rules.position_velocity_target import apply as apply_position_velocity_target
 from rules.soft_angle import apply as apply_soft_angle
+from rules.trajectory_target import apply as apply_trajectory_target
 from src.DRONE.drone_model import OurModel
 from src.MPC.CASCADE.controller import CascadeController
 from src.MPC.FULL.controller import FullMPCController
@@ -68,6 +69,7 @@ PYBULLET_WINDOW_TITLE = "Bullet Physics ExampleBrowser using OpenGL3+ [btgl] Rel
 TARGET_RULES = {
     "basic_target": apply_basic_target,
     "position_velocity_target": apply_position_velocity_target,
+    "trajectory_target": apply_trajectory_target,
 }
 
 
@@ -304,7 +306,10 @@ if __name__ == "__main__":
                 mpc_solved = i % mpc._pid_steps_per_mpc == 0
                 prediction = mpc._x_pred[0:3, :]
             elif i % STEPS_PER_MPC == 0:
-                action[0, :] = mpc.computeControlFromState(MPC_DT, obs[0], target)
+                ts = t + MPC_DT * np.arange(MPC_HORIZON + 1)
+                action[0, :] = mpc.computeControlFromState(
+                    MPC_DT, obs[0], traj.pos(t), target_vel=traj.vel(t),
+                    ref_pos=traj.pos(ts).T, ref_vel=traj.vel(ts).T)
                 mpc_solved = True
                 prediction = mpc.predicted_positions
             if mpc_solved:

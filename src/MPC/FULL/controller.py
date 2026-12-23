@@ -197,6 +197,9 @@ class FullMPCController(BaseControl, ControllerTemplate):
         # Target State (velocity)
         self.vtarget = cp.Parameter(3)
 
+        self.ref_pos = cp.Parameter((3, self.horizon + 1))
+        self.ref_vel = cp.Parameter((3, self.horizon + 1))
+
         """
         Copy the template stuff
         """
@@ -217,6 +220,8 @@ class FullMPCController(BaseControl, ControllerTemplate):
         target_rpy=np.zeros(3),
         target_vel=np.zeros(3),
         target_rpy_rates=np.zeros(3),
+        ref_pos = None,
+        ref_vel = None,
     ):
 
         # Unpack the state coming from the API
@@ -233,10 +238,16 @@ class FullMPCController(BaseControl, ControllerTemplate):
         )
 
         # Set the target
-        self.xtarget.value = target_pos
 
-        # Set the target velocity
+        self.xtarget.value = target_pos
         self.vtarget.value = target_vel
+
+        if ref_pos is None:            # old behaviour: constant target, zero velocity
+            ref_pos = np.tile(np.reshape(target_pos, (3, 1)), self.horizon + 1)
+        if ref_vel is None:
+            ref_vel = np.tile(np.reshape(target_vel, (3, 1)), self.horizon + 1)
+        self.ref_pos.value = ref_pos
+        self.ref_vel.value = ref_vel
 
         return self.stepMPC(
             control_timestep,

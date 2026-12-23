@@ -4,7 +4,7 @@ The corridor worlds are 2.5D (every wall is full height), so planning in the xy 
 fixed altitude z is enough. Collision checks use the World geometry: a point is free if a
 sphere of radius world.inflation around it touches no obstacle and stays inside the arena.
 
-Run: python -m planning.rrt_star --seed 0 --leg 0
+Run: python -m planning.rrt_star --seed 0 --leg 2 (--informed)
 """
 
 import argparse
@@ -17,7 +17,6 @@ from matplotlib.patches import Ellipse
 
 from world_generation.geometry import is_point_free, is_segment_free
 
-
 # Node class representing a state in the space
 class Node:
     def __init__(self, x, y):
@@ -28,7 +27,7 @@ class Node:
 
 # RRT* algorithm
 class RRTStar:
-    def __init__(self, start, goal, world, z, step_size=0.6, max_iter=6000, informed=False):
+    def __init__(self, start, goal, world, z, step_size=0.6, max_iter=6000, informed=True):
         self.start = Node(start[0], start[1])
         self.goal = Node(goal[0], goal[1])
         self.world = world
@@ -249,7 +248,7 @@ def shortcut_path(world, xy, z, margin=0.0):
 
 
 def plan_leg(world, a, b, step_size=0.6, max_iter=6000, retries=2, shortcut_margin=0.0,
-             informed=False):
+             informed=True):
     """RRT* from via point a to via point b, both (3,) arrays.
 
     Plans in the xy plane at z = a[2] (walls are full height, so the altitude does not
@@ -282,7 +281,7 @@ def plan_leg(world, a, b, step_size=0.6, max_iter=6000, retries=2, shortcut_marg
 
 
 def plan_route(world, step_size=0.6, max_iter=6000, retries=2, shortcut_margin=0.0,
-               informed=False, verbose=False):
+               informed=True, verbose=False):
     """Full route start -> w1 -> ... -> goal, one RRT* per leg (see plan_leg).
 
     Returns (route, legs): route is the (N, 3) concatenation of the legs with the shared
