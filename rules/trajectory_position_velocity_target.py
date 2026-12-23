@@ -33,22 +33,14 @@ def input_cost(ctrl: "ControllerTemplate", step: int, weight: float = 0.1):
 
 
 # A distance
-def distance_cost(
-    ctrl: "ControllerTemplate",
-    step: int,
-    weight: float = 10.0,
-):
-    tgt = ctrl.xtarget
-    return weight * cp.sum_squares(ctrl.pos(step) - tgt)
+def distance_cost(ctrl, step, weight=10.0):
+    # We use the full trajectory tracking cost here (from step 0 to horizon)
+    return weight * cp.sum_squares(ctrl.pos(step) - ctrl.xtarget[:, step])
 
 
-def velocity_cost(
-    ctrl: "ControllerTemplate",
-    step: int,
-    weight: float = 1.0,
-):
-    tgt = ctrl.vtarget
-    return weight * cp.sum_squares(ctrl.vel(step) - tgt)
+def velocity_cost(ctrl, step, weight=1.0):
+    # We use the full trajectory tracking cost here (from step 0 to horizon)
+    return weight * cp.sum_squares(ctrl.vel(step) - ctrl.vtarget[:, step])
 
 
 def apply(

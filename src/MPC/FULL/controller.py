@@ -193,12 +193,9 @@ class FullMPCController(BaseControl, ControllerTemplate):
         # Initial state
         self.x0 = cp.Parameter(12)
         # Target State (position)
-        self.xtarget = cp.Parameter(3)
+        self.xtarget = cp.Parameter((3, self.horizon + 1))
         # Target State (velocity)
-        self.vtarget = cp.Parameter(3)
-
-        self.ref_pos = cp.Parameter((3, self.horizon + 1))
-        self.ref_vel = cp.Parameter((3, self.horizon + 1))
+        self.vtarget = cp.Parameter((3, self.horizon + 1))
 
         """
         Copy the template stuff
@@ -216,12 +213,10 @@ class FullMPCController(BaseControl, ControllerTemplate):
         self,
         control_timestep,
         state,
-        target_pos: np.ndarray,
-        target_rpy=np.zeros(3),
-        target_vel=np.zeros(3),
-        target_rpy_rates=np.zeros(3),
-        ref_pos = None,
-        ref_vel = None,
+        target_pos:np.ndarray,
+        target_rpy:np.ndarray=np.zeros(3),
+        target_vel:np.ndarray=np.zeros(3),
+        target_rpy_rates:np.ndarray=np.zeros(3),
     ):
 
         # Unpack the state coming from the API
@@ -237,17 +232,20 @@ class FullMPCController(BaseControl, ControllerTemplate):
             ]
         )
 
-        # Set the target
-
-        self.xtarget.value = target_pos
-        self.vtarget.value = target_vel
-
-        if ref_pos is None:            # old behaviour: constant target, zero velocity
-            ref_pos = np.tile(np.reshape(target_pos, (3, 1)), self.horizon + 1)
-        if ref_vel is None:
-            ref_vel = np.tile(np.reshape(target_vel, (3, 1)), self.horizon + 1)
-        self.ref_pos.value = ref_pos
-        self.ref_vel.value = ref_vel
+        # Single end point tracking - We only pass the end point velocity or position
+        #   - Use self.xtarget[-1] and self.vtarget[-1] in the cost function
+        # Continuous tracking - We pass the entire trajectory of positions and velocities across the horizon
+        #   - Use self.xtarget and self.vtarget in the cost function
+        if target_pos.shape == (3,) or target_pos.shape == (3, 1):
+            self.xtarget.value = np.tile(np.reshape(target_pos, (3, 1)), self.horizon + 1)
+        else:
+            assert target_pos.shape == (3, self.horizon + 1), "target_pos must be shape (3,) or (3, horizon + 1)"
+            self.xtarget.value = target_pos
+        if target_vel.shape == (3,) or target_vel.shape == (3, 1):
+            self.vtarget.value = np.tile(np.reshape(target_vel, (3, 1)), self.horizon + 1)
+        else:
+            assert target_vel.shape == (3, self.horizon + 1), "target_vel must be shape (3,) or (3, horizon + 1)"
+            self.vtarget.value = target_vel
 
         return self.stepMPC(
             control_timestep,
