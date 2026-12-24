@@ -200,6 +200,25 @@ def choose_obstacle(obstacles, current, p_world, detect, lateral):
     return seen[0] if seen else None
 
 
+def hold_in_front(P, x_stop, obstacle):
+    """From the first reference point of P (3, N+1) that is past x_stop, put all the points where the
+    reference crosses x_stop. Moving back only their x would keep the y of the path after the wall:
+    if the path bends there, the points would pull the drone sideways along the wall.
+    Returns the index of the first point held (N+1: none)."""
+    past = P[0] > x_stop
+    if not past.any():
+        return P.shape[1]
+    k = int(np.argmax(past))
+    if k > 0:   # the crossing is between the points k-1 and k
+        a = (x_stop - P[0, k - 1]) / (P[0, k] - P[0, k - 1])
+        obstacle["crossing"] = (x_stop, P[1:, k - 1] + a * (P[1:, k] - P[1:, k - 1]))
+    x_known, yz = obstacle.get("crossing", (None, None))
+    if x_known != x_stop:   # the whole reference is already past and the crossing was never seen
+        yz = P[1:, 0].copy()
+    P[0, k:], P[1:, k:] = x_stop, yz[:, None]
+    return k
+
+
 def pull(P_yz, weights, walls):
     """y-z of one reference point after the pull of the seen walls (see SEVERAL WALLS above).
     weights: one weight per wall (0 for a wall that is not seen or too far)."""
@@ -289,6 +308,11 @@ def apply(
             # drone has not passed. Bring them back in front of that wall first, so they aim at ITS
             # opening. Otherwise they aim at the next walls, and with close walls (vertical S: one
             # opening up, the next one down) the drone stays stuck in front of the first one.
+            held = hold_in_front(P, hi[0], current)
+            # points held at one y must not ask for a sideways speed either (the speed of the bend)
+            V = ctrl.ref_vel.value.T @ frame.R.T
+            V[held:, 1] = 0.0
+            ctrl.ref_vel.value = (V @ frame.R).T
             P[0] = np.clip(P[0], lo[0], hi[0])
             for k in range(P.shape[1]):
                 if guidance:

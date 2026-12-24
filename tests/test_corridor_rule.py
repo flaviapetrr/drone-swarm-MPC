@@ -203,3 +203,20 @@ def test_waiting_reference_does_not_cut_the_corner_after_an_obstacle():
 def test_waiting_changes_nothing_when_the_drone_keeps_up():
     traj = StraightReference(ObstacleFrame())
     assert np.allclose(fly(traj), fly(traj, wait=(0.3, 0.8)), atol=1e-6)
+
+
+def test_does_not_slide_sideways_while_waiting_at_a_bar():
+    """Bend at the last bar of a vertical S: the reference points past the bend must not pull the
+    drone sideways along the bars while it still has to pass them."""
+    bars = VerticalS(x=0.0, y=0.0, yaw=0.0, left=1.3, right=1.3, anchor=0.05, height=4.0, thickness=0.1,
+                     low_top=2.2, high_bottom=1.6, spacing=1.5, count=3)
+    traj = TurningReference(ObstacleFrame(), [(-7, 0), (1.5, 0), (4.5, 3), (4.5, 12)])
+    path = fly(traj, vertical_s_openings(bars), np.array([(-30.0, -30.0, 0.0), (30.0, 30.0, 4.0)]),
+               wait=(0.3, 0.8), extra=12.0, frame=ObstacleFrame(), leave=2.0, lateral=1.5)
+    assert clearance(path, bars) >= R - 0.01
+    assert np.linalg.norm(path[-1] - traj.pos(traj.T)) < 0.1
+    # until the drone leaves the front of the last bar (then it may start the bend)
+    last_front = vertical_s_openings(bars)[-1].x_front - R
+    waiting = np.arange(len(path)) < np.argmax(path[:, 0] > last_front + 0.01)
+    assert waiting.any()
+    assert np.abs(path[waiting, 1]).max() < 0.05
