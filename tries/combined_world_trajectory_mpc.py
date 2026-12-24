@@ -8,8 +8,8 @@ start via point, in the air) and at every control step the MPC gets one target p
 traj.pos(t + lookahead), from the saved trajectory (position-only reference).
 
 Run from the repo root:
-    python tries/combined_world_trajectory_mpc.py [--seed 0] [--lookahead 0.0] [--no-gui]
-                                                  [--record]
+    python tries/combined_world_trajectory_mpc.py [--seed 0] [--target-rule basic_target]
+                                                  [--lookahead 0.0] [--no-gui] [--record]
 --record saves an MP4 of the GUI window in results/ (needs the GUI and ffmpeg in PATH; it is a
 screen capture, so keep the window visible).
 The trajectory file is made once with
@@ -34,8 +34,10 @@ from gym_pybullet_drones.utils.enums import DroneModel, Physics
 from gym_pybullet_drones.utils.utils import sync
 
 from planning.trajectory import Trajectory
+from rules.basic_target import apply as apply_basic_target
+from rules.end_position_velocity_target import apply as apply_position_velocity_target
 from rules.soft_angle import apply as apply_soft_angle
-from rules.world_target import apply as apply_world_target
+from rules.trajectory_position_velocity_target import apply as apply_trajectory_target
 from src.DRONE.drone_model import OurModel
 from src.MPC.CASCADE.controller import CascadeController
 from src.MPC.FULL.controller import FullMPCController
@@ -63,6 +65,41 @@ VIDEO_FILE = "combined_{mpc}_seed{seed}_la{lookahead}_{stamp}.mp4"   # in result
 WINDOW_SIZE = (1280, 720)     # [px] GUI window = video size; bigger gets shrunk by Windows
 VIDEO_FPS = 30
 PYBULLET_WINDOW_TITLE = "Bullet Physics ExampleBrowser using OpenGL3+ [btgl] Release build"
+
+TARGET_RULES = {
+    "basic_target": apply_basic_target,
+    "position_velocity_target": apply_position_velocity_target,
+    "trajectory_target": apply_trajectory_target,
+}
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        description="Simulate one drone tracking a planned trajectory through a generated world.")
+    trajectory = parser.add_argument_group("World and trajectory")
+    trajectory.add_argument("--seed", type=int, default=0, help="world seed (default: 0)")
+    trajectory.add_argument("--traj", default=None,
+                            help="trajectory file (defaults to the seed-specific file)")
+    trajectory.add_argument("--lookahead", type=float, default=0.0,
+                            help="target time offset in seconds (default: 0)")
+
+    controller = parser.add_argument_group("Controller")
+    controller.add_argument("--mpc", choices=["cascade", "full"], default="cascade",
+                            help="MPC controller (default: cascade)")
+    controller.add_argument("--target-rule", choices=TARGET_RULES, default="basic_target",
+                            help="target objective rule (default: basic_target)")
+
+    display = parser.add_argument_group("Display and recording")
+    display.add_argument("--no-gui", action="store_true", help="disable the PyBullet GUI")
+    display.add_argument("--record", action="store_true",
+                         help="save a GUI MP4 in results/ (requires ffmpeg)")
+    return parser
+
+
+def apply_target_rule(ctrl, target_rule, bounds):
+    """Apply the selected target rule using the world's [low, high] position bounds."""
+    low, high = bounds
+    TARGET_RULES[target_rule](ctrl, low=low, high=high)
 
 
 def draw_reference(client, traj):
@@ -181,19 +218,7 @@ def obstacle_contacts(env):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--seed", type=int, default=0, help="world seed")
-    parser.add_argument("--traj", default=None,
-                        help="trajectory file (default planning/trajectories/seed_<seed>.npz)")
-    parser.add_argument("--lookahead", type=float, default=0.0,
-                        help="[s] the target is traj.pos(t + lookahead)")
-    parser.add_argument("--mpc", choices=["cascade", "full"], default="cascade",
-                        help="cascade: MPC + inner PID (team choice); full: Matteo's soft MPC")
-    parser.add_argument("--no-gui", action="store_true")
-    parser.add_argument("--record", action="store_true",
-                        help="save an MP4 of the GUI in results/ (needs the GUI and ffmpeg)")
-    args = parser.parse_args()
+    args = build_parser().parse_args()
     if args.record and args.no_gui:
         print("WARNING: video recording needs the GUI; --no-gui given, no video.")
         args.record = False
@@ -235,7 +260,7 @@ if __name__ == "__main__":
         obs, _ = env.reset()
         # reset() wipes the simulation: spawn the world after it
         world = spawn_world(args.seed, env.CLIENT, draw=env.GUI)
-        apply_world_target(mpc, world)   # position bounds from the world arena
+        apply_target_rule(mpc, args.target_rule, world.bounds)
         if args.mpc == "full":
             apply_soft_angle(mpc)   # needs the attitude state: the cascade MPC has none
         if env.GUI:
@@ -267,6 +292,13 @@ if __name__ == "__main__":
         for i in range(n_steps):
             t = i * env.CTRL_TIMESTEP
             target = traj.pos(t + args.lookahead)
+            """
+
+            ADD TARGET VELOCITY HERE
+            Change all calls to mpc.computeControlFromState to include the target velocity as well.
+            mpc.computeControlFromState(env.CTRL_TIMESTEP, obs[0], i, target_pos=target, target_vel=...)
+
+            """
             mpc_solved = False
             if args.mpc == "cascade":
                 action[0, :], _, _ = mpc.computeControlFromState(env.CTRL_TIMESTEP, obs[0], i,
@@ -274,7 +306,14 @@ if __name__ == "__main__":
                 mpc_solved = i % mpc._pid_steps_per_mpc == 0
                 prediction = mpc._x_pred[0:3, :]
             elif i % STEPS_PER_MPC == 0:
-                action[0, :] = mpc.computeControlFromState(MPC_DT, obs[0], target)
+                # Pass in the full reference trajectory for the next MPC_HORIZON steps, not just the target
+                ts = t + MPC_DT * np.arange(MPC_HORIZON + 1)
+
+                # In the controller computeControlFromState, pass the full reference trajectory
+                # The rules will differentiate between full reference trajectory and final-step target tracking.
+                action[0, :] = mpc.computeControlFromState(
+                    MPC_DT, obs[0], target_pos=traj.pos(ts).T, target_vel=traj.vel(ts).T)
+                
                 mpc_solved = True
                 prediction = mpc.predicted_positions
             if mpc_solved:

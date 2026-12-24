@@ -1,5 +1,7 @@
 from collections.abc import Callable, Iterable, Sequence
 
+from src.mpc_template import DynamicsTemplate
+from src.mpc_template import ControllerTemplate
 from src.MPC.FULL.core_rules import apply_core_rules
 from gym_pybullet_drones.control.BaseControl import BaseControl
 from gym_pybullet_drones.utils.enums import DroneModel
@@ -7,14 +9,6 @@ from gym_pybullet_drones.utils.enums import DroneModel
 import cvxpy as cp
 import numpy as np
 from scipy.linalg import expm
-
-
-from src.mpc_template import (
-    DynamicsTemplate,
-    ControllerTemplate,
-    ConstraintRule,
-    CostRule,
-)
 
 
 class FullMPCDynamics(DynamicsTemplate):
@@ -199,7 +193,9 @@ class FullMPCController(BaseControl, ControllerTemplate):
         # Initial state
         self.x0 = cp.Parameter(12)
         # Target State (position)
-        self.xtarget = cp.Parameter(3)
+        self.xtarget = cp.Parameter((3, self.horizon + 1))
+        # Target State (velocity)
+        self.vtarget = cp.Parameter((3, self.horizon + 1))
 
         """
         Copy the template stuff
@@ -217,10 +213,10 @@ class FullMPCController(BaseControl, ControllerTemplate):
         self,
         control_timestep,
         state,
-        target_pos: np.ndarray,
-        target_rpy=np.zeros(3),
-        target_vel=np.zeros(3),
-        target_rpy_rates=np.zeros(3),
+        target_pos:np.ndarray,
+        target_rpy:np.ndarray=np.zeros(3),
+        target_vel:np.ndarray=np.zeros(3),
+        target_rpy_rates:np.ndarray=np.zeros(3),
     ):
 
         # Unpack the state coming from the API
@@ -236,8 +232,20 @@ class FullMPCController(BaseControl, ControllerTemplate):
             ]
         )
 
-        # Set the target
-        self.xtarget.value = target_pos
+        # Single end point tracking - We only pass the end point velocity or position
+        #   - Use self.xtarget[-1] and self.vtarget[-1] in the cost function
+        # Continuous tracking - We pass the entire trajectory of positions and velocities across the horizon
+        #   - Use self.xtarget and self.vtarget in the cost function
+        if target_pos.shape == (3,) or target_pos.shape == (3, 1):
+            self.xtarget.value = np.tile(np.reshape(target_pos, (3, 1)), self.horizon + 1)
+        else:
+            assert target_pos.shape == (3, self.horizon + 1), "target_pos must be shape (3,) or (3, horizon + 1)"
+            self.xtarget.value = target_pos
+        if target_vel.shape == (3,) or target_vel.shape == (3, 1):
+            self.vtarget.value = np.tile(np.reshape(target_vel, (3, 1)), self.horizon + 1)
+        else:
+            assert target_vel.shape == (3, self.horizon + 1), "target_vel must be shape (3,) or (3, horizon + 1)"
+            self.vtarget.value = target_vel
 
         return self.stepMPC(
             control_timestep,

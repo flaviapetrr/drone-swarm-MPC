@@ -68,15 +68,13 @@ class ControllerTemplate(ABC):
         steps = list(steps)
         self._check_steps(steps, max_k=self.horizon)
         self._constraint_rules.append((rule, steps))
-        if hasattr(self, "_problem"):
-            self._problem = None
+        self.problem = None
 
     def add_cost(self, rule: CostRule, steps: Iterable[int]) -> None:
         steps = list(steps)
         self._check_steps(steps, max_k=self.horizon)
         self._cost_rules.append((rule, steps))
-        if hasattr(self, "_problem"):
-            self._problem = None
+        self.problem = None
 
     def add_slack(self, name: str, size: int) -> None:
         """Create a nonnegative slack block with one column per step (0..horizon)."""
@@ -94,6 +92,8 @@ class ControllerTemplate(ABC):
                 raise ValueError(f"step {k} is outside 0..{max_k}")
 
     def _apply_rules(self) -> None:
+        self.cost = cp.Constant(0.0)
+        self.constraints = []
         for rule, steps in self._constraint_rules:
             for k in steps:
                 result = rule(self, k)

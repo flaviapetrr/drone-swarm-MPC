@@ -15,12 +15,16 @@ if TYPE_CHECKING:
     from src.mpc_template import ControllerTemplate
 
 
-# Simple bounding box for our drone
-# EVERY FUNCTION MUST HAVE ctrl and step as arguments
-def position_bounds(ctrl: "ControllerTemplate", step: int):
+# Default bounding box for our drone
+def position_bounds(
+    ctrl: "ControllerTemplate",
+    step: int,
+    low: np.ndarray,
+    high: np.ndarray,
+):
     return [
-        ctrl.pos(step) <= np.array([20.0, 10.0, 20.0]),
-        ctrl.pos(step) >= np.array([-20.0, -10.0, -20.0]),
+        ctrl.pos(step) <= high,
+        ctrl.pos(step) >= low,
     ]
 
 
@@ -44,10 +48,16 @@ def velocity_cost(ctrl: "ControllerTemplate", step: int, weight: float = 1.0):
 
 def apply(
     ctrl: "ControllerTemplate",
+    low: tuple[float, float, float] = (-20.0, -10.0, -20.0),
+    high: tuple[float, float, float] = (20.0, 10.0, 20.0),
 ) -> None:
+    low, high = np.asarray(low, dtype=float), np.asarray(high, dtype=float)
 
     # Hard position limits at steps 0..horizon-1
-    ctrl.add_constraint(position_bounds, steps=range(0, ctrl.horizon))
+    ctrl.add_constraint(
+        lambda c, k: position_bounds(c, k, low, high),
+        steps=range(0, ctrl.horizon),
+    )
 
     ctrl.add_cost(velocity_cost, steps=range(0, ctrl.horizon + 1))
 
