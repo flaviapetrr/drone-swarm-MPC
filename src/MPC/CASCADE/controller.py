@@ -86,9 +86,9 @@ class CascadeController(BaseControl, ControllerTemplate):
         # Initial Position
         self.x0 = cp.Parameter(6)
         # Target State (position)
-        self.xtarget = cp.Parameter(3)
-        # Slack Variables
-        self._slacks: dict[str, cp.Variable] = {}
+        self.xtarget = cp.Parameter((3, self.horizon + 1))
+        # Target State (velocity)
+        self.vtarget = cp.Parameter((3, self.horizon + 1))
 
         self._x_pred = None
 
@@ -120,7 +120,25 @@ class CascadeController(BaseControl, ControllerTemplate):
             ]
         )
 
-        self.xtarget.value = target_pos
+        if target_pos.shape == (3,) or target_pos.shape == (3, 1):
+            self.xtarget.value = np.tile(
+                np.reshape(target_pos, (3, 1)), self.horizon + 1
+            )
+        else:
+            assert target_pos.shape == (3, self.horizon + 1), (
+                "target_pos must be shape (3,) or (3, horizon + 1)"
+            )
+            self.xtarget.value = target_pos
+
+        if target_vel.shape == (3,) or target_vel.shape == (3, 1):
+            self.vtarget.value = np.tile(
+                np.reshape(target_vel, (3, 1)), self.horizon + 1
+            )
+        else:
+            assert target_vel.shape == (3, self.horizon + 1), (
+                "target_vel must be shape (3,) or (3, horizon + 1)"
+            )
+            self.vtarget.value = target_vel
 
         """
         MPC trajectory planning

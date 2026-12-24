@@ -298,12 +298,11 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
         self._u_prev_i = np.zeros(4)
         # Initial state
         self.x0 = cp.Parameter(12)
-        # Shared centre trajectory and the per-step applied formation rotation,
-        # stored as one flat (3, 3*H_p) Parameter (column block 3k:3k+3 = R_k)
-        # so the whole chain is written in one shot. 2-D on purpose: a 3-D
-        # Parameter forces CVXPY's SCIPY canonicalization backend and ~3x the
-        # compile time for identical results.
-        self.centre_path = cp.Parameter((3, self.H_p + 1))
+        # Target position of center of formation (world frame)
+        self.xtarget = cp.Parameter((3, self.H_p + 1))
+        # Target velocity of center of formation (world frame)
+        self.vtarget = cp.Parameter((3, self.H_p + 1))
+        # Offset rotations for each step of the horizon, shape (3, 3 * H_p)
         self.offset_rotations = cp.Parameter((3, 3 * self.H_p))
 
         """
@@ -384,6 +383,17 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
         )
 
         self.x0.value = x
+        target_vel = np.asarray(target_vel, dtype=float)
+        if target_vel.shape in ((3,), (3, 1)):
+            self.vtarget.value = np.tile(
+                target_vel.reshape(3, 1), (1, self.H_p + 1)
+            )
+        else:
+            assert target_vel.shape == (3, self.H_p + 1), (
+                "target_vel must be shape (3,) or (3, horizon + 1)"
+            )
+            self.vtarget.value = target_vel
+
         # set_centre_path's dedup guard makes the redundant re-set of an
         # already-accepted (path, waypoint) a cheap no-op.
         self.set_centre_path(centre_path, waypoint=waypoint)
@@ -462,10 +472,10 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
     @property
     def target(self) -> np.ndarray:
         """Immediate world-frame position reference for this drone."""
-        if self.centre_path.value is None or self.offset_rotations.value is None:
+        if self.xtarget.value is None or self.offset_rotations.value is None:
             raise RuntimeError("Set the centre path before reading the target")
         return (
-            self.centre_path.value[:, 1]
+            self.xtarget.value[:, 1]
             + self.offset_rotations.value[:, 0:3] @ self.offset
         )
 
@@ -577,7 +587,7 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
         # leads ahead toward the future directions.
         self._last_rotation = rotations[:, :, 0]
 
-        self.centre_path.value = centre_path.T
+        self.xtarget.value = centre_path.T
         self.offset_rotations.value = np.moveaxis(rotations, 2, 1).reshape(
             3, 3 * self.H_p
         )

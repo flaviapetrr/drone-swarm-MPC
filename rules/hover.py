@@ -20,9 +20,9 @@ def position_bounds(
 
 
 def distance_cost(
-    ctrl: "ControllerTemplate", step: int, target_pos: np.ndarray, weight: float
+    ctrl: "ControllerTemplate", step: int, weight: float
 ):
-    return weight * cp.sum_squares(ctrl.pos(step) - target_pos)
+    return weight * cp.sum_squares(ctrl.pos(step) - ctrl.xtarget[:, step])
 
 
 def velocity_cost(ctrl: "ControllerTemplate", step: int, weight: float):
@@ -35,7 +35,6 @@ def input_cost(ctrl: "ControllerTemplate", step: int, weight: float):
 
 def apply(
     ctrl: "ControllerTemplate",
-    target_pos: np.ndarray,
     horizon: int,
     pos_min: np.ndarray,
     pos_max: np.ndarray,
@@ -48,7 +47,7 @@ def apply(
         steps=range(1, horizon + 1),
     )
     ctrl.add_cost(
-        lambda c, k: distance_cost(c, k, target_pos=target_pos, weight=pos_weight),
+        lambda c, k: distance_cost(c, k, weight=pos_weight),
         steps=range(0, horizon + 1),
     )
     ctrl.add_cost(

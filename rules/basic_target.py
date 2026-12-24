@@ -34,7 +34,7 @@ def distance_cost(
     step: int,
     weight: float = 10.0,
 ):
-    tgt = ctrl.xtarget
+    tgt = ctrl.xtarget[:, step]
     return weight * cp.sum_squares(ctrl.pos(step) - tgt)
 
 

@@ -48,7 +48,7 @@ def distance_cost(
     Error in the formations center to the destination
     """
     tgt = (
-        ctrl.centre_path[:, step + 1]
+        ctrl.xtarget[:, step + 1]
         + ctrl.offset_rotations[:, 3 * step : 3 * step + 3] @ ctrl.offset
     )
     return weight * cp.sum_squares(ctrl.pos(step + 1) - tgt)
