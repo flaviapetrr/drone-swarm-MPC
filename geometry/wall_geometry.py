@@ -102,6 +102,31 @@ def window_opening(window):
                        z_lo=window.hole_z - half_z, z_hi=window.hole_z + half_z)
 
 
+def vertical_s_openings(vertical_s):
+    """One WallOpening per bar of a VerticalS (world_generation/obstacles.py), in flight order.
+
+    Same frame (u, v, z) as window_opening. A bar is a wall whose opening is the whole corridor
+    width, from its top to the ceiling (low bar) or from the floor to its bottom (high bar):
+
+        z ^  ceiling --------------------------
+          |   opening        ##       opening
+          |     ##           ##         ##
+          |     ##        opening       ##
+        0 +-----##----------------------##----> u
+
+    The sides of the opening are the corridor wall faces at that bar (left, right), and the
+    ceiling is `height`: corridor_boxes keeps the drone r away from them too.
+    """
+    half_u = vertical_s.thickness / 2
+    openings = []
+    for u, low, left, right in zip(vertical_s.u_centers(), vertical_s.is_low(),
+                                   vertical_s.left, vertical_s.right):
+        z_lo, z_hi = (vertical_s.low_top, vertical_s.height) if low else (0.0, vertical_s.high_bottom)
+        openings.append(WallOpening(x_front=float(u - half_u), x_back=float(u + half_u),
+                                    y_lo=-float(right), y_hi=float(left), z_lo=z_lo, z_hi=z_hi))
+    return openings
+
+
 def corridor_boxes(opening, r, L, bounds):
     """The three boxes [BEFORE, THROUGH, AFTER] for drone centre positions.
 
