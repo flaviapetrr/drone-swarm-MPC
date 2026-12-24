@@ -67,6 +67,17 @@ if TYPE_CHECKING:
 # All the walls of one call share the same frame. Without `frame` it is the world frame.
 
 
+# SWITCHING A WALL ON AND OFF (`lateral`): the BEFORE and AFTER boxes are half-spaces, so they also
+# act far away from the wall, where a route with turns may have to cross the plane of the wall.
+# With `lateral` a wall only acts around its opening:
+#   on     : the drone is in front of the wall, within `detect` along u and within `lateral` of the
+#            hole centre along v (so it is in the corridor of the wall, not in another one)
+#   return : after the opening the guidance fades out over `leave` metres, back to the global reference
+#   off    : once the drone is `leave` metres past the opening zone, for the rest of the flight
+# Distances after the opening also count v beyond `lateral`, so a route that turns right after the
+# wall still gets away from it. Without `lateral` a wall that has been seen acts until the end.
+
+
 # EVERY FUNCTION MUST HAVE ctrl and step as arguments
 # lo − s_k  ≤  R (p_k − origin)  ≤  hi + s_k     s_k ≥ 0
 # p_k = predicted position, R and origin = frame of the wall
@@ -104,14 +115,34 @@ def current_box(boxes, p, last: int, tol: float = 1e-3) -> int:
     return last
 
 
-def guidance_weight(x, entry_x, exit_x, approach, leave):
+def side_distance(y, wall, lateral):
+    """How far y is outside the strip of half-width `lateral` around the hole centre [m] (0 inside)."""
+    return max(abs(y - wall["y_mid"]) - lateral, 0.0)
+
+
+def update_seen(wall, p, detect, lateral):
+    """Switch one wall on or off for the drone at p (see SWITCHING A WALL ON AND OFF above)."""
+    front, side = wall["opening"].x_front, side_distance(p[1], wall, lateral)
+    if np.isinf(lateral):       # no switching off: seen as soon as the front is within `detect`
+        wall["seen"] = front - p[0] <= detect
+    elif wall["passed"]:
+        wall["seen"] = False
+    elif wall["box"] == 0:      # not in the opening yet: only from the front, in the wall's corridor
+        near = side == 0.0 and front - p[0] <= detect
+        wall["seen"] = near and (wall["seen"] or p[0] <= front)
+    elif np.hypot(max(p[0] - wall["exit_x"], 0.0), side) >= wall["leave"]:
+        wall["seen"], wall["passed"] = False, True
+
+
+def guidance_weight(x, entry_x, exit_x, approach, leave, side=0.0):
     """How much a reference point at x is moved toward the opening: 1 between the entry and the
-    exit of the opening, fading linearly to 0 over `approach` metres before and `leave` after."""
+    exit of the opening, fading linearly to 0 over `approach` metres before and `leave` after.
+    side: distance of the point from the strip of the wall (side_distance), it fades the weight too."""
     # how far the point is before the entry (fraction of 5m)
     # = 0 -> already past
-    before = max(entry_x - x, 0.0) / approach
+    before = np.hypot(max(entry_x - x, 0.0), side) / approach
     # same for after
-    after = max(x - exit_x, 0.0) / leave
+    after = np.hypot(max(x - exit_x, 0.0), side) / leave
     # weight = 1 − the larger of the two, kept between 0 and 1
     return float(np.clip(1.0 - max(before, after), 0.0, 1.0))
 
@@ -129,7 +160,8 @@ def wall_data(opening, r, L, bounds, aim_margin):
     entry_x = opening.x_front - r - L / 2  # middle of the overlap before the opening
     exit_x = opening.x_back + r + L / 2  # middle of the overlap after the opening
     return dict(opening=opening, boxes=boxes, aim_lo=aim_lo, aim_hi=aim_hi,
-                entry_x=entry_x, exit_x=exit_x, box=0, seen=False)
+                entry_x=entry_x, exit_x=exit_x, y_mid=(opening.y_lo + opening.y_hi) / 2,
+                box=0, seen=False, passed=False)
 
 
 def pull(P_yz, weights, walls):
@@ -156,6 +188,8 @@ def apply(
     detect: float = np.inf,     # [m] the wall is only known to the MPC once its front is this close (inf: always)
     goal=None,                  # final point of the global reference: the fade-out ends there at the latest
     frame=None,                 # ObstacleFrame the openings are given in (None: world frame)
+    lateral: float = np.inf,    # [m] a wall only acts within this distance of its hole centre along y, and is
+                                #     switched off after the passage (inf: it acts until the end)
 ) -> None:
     """opening: WallOpening or list of them; r: inflation [m]; L: overlap length [m]; bounds: (2, 3) arena.
     bounds and goal are always in the world frame, the openings in `frame`."""
@@ -167,6 +201,9 @@ def apply(
     walls = [wall_data(o, r, L, bounds, aim_margin) for o in openings]
     for wall in walls:  # a wall close to the goal: the fade-out must be over at the goal, or the drone stops off it
         wall["leave"] = leave if goal is None else float(np.clip(goal[0] - wall["exit_x"], 0.5, leave))
+        if np.isfinite(lateral) and goal is not None and (
+                goal[0] < wall["exit_x"] or side_distance(goal[1], wall, lateral) > 0):
+            wall["leave"] = leave  # the route turns after the wall: the goal is not right behind it
     arena_lo, arena_hi = np.asarray(bounds[0], float), np.asarray(bounds[1], float)
     
     # empty slots for box corners -> box_constraint()
@@ -181,9 +218,8 @@ def apply(
         p0 = frame.to_local(ctrl.x0.value[0:3])
         lo, hi = arena_lo.copy(), arena_hi.copy()
         for wall in walls:
-            # check if drone is within detectable range
-            # Front face x - drone x ≤ detect
-            wall["seen"] = wall["opening"].x_front - p0[0] <= detect  # False: wall not visible yet
+            # check if drone is within detectable range (False: wall not visible yet, or passed)
+            update_seen(wall, p0, detect, lateral)
             # if detectable find current box
             # if not 0
             wall["box"] = current_box(wall["boxes"], p0, wall["box"]) if wall["seen"] else 0
@@ -208,7 +244,8 @@ def apply(
             # loop over horizon
             for k in range(P.shape[1]):
                 if guidance:
-                    weights = [guidance_weight(P[0, k], wall["entry_x"], wall["exit_x"], approach, wall["leave"])
+                    weights = [guidance_weight(P[0, k], wall["entry_x"], wall["exit_x"], approach, wall["leave"],
+                                               side_distance(P[1, k], wall, lateral))
                                if wall["seen"] else 0.0 for wall in walls]
                     P[1:, k] = pull(P[1:, k], weights, walls)
                 P[:, k] = np.clip(P[:, k], lo, hi)  # never ask for a point outside the box

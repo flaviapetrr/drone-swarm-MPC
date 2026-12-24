@@ -38,12 +38,31 @@ def make_window(yaw):
                       thickness=0.1, hole_width=1.0, hole_height=1.0, hole_offset=0.7, hole_z=2.0)
 
 
-def fly(traj, opening=None, **kwargs):
+class TurningReference:
+    """Constant speed along corners (u, v) at z = 1: crosses the plane of the wall three times, but
+    only the second crossing is at the wall (v = 0)."""
+
+    CORNERS = np.array([(6, -8), (-7, -8), (-7, 0), (7, 0), (7, 8), (-6, 8)], dtype=float)
+
+    def __init__(self, frame):
+        steps = np.linalg.norm(np.diff(self.CORNERS, axis=0), axis=1)
+        self.frame, self.times = frame, np.concatenate([[0.0], np.cumsum(steps)]) / SPEED
+        self.T = self.times[-1]
+
+    def pos(self, t):
+        u, v = (np.interp(t, self.times, self.CORNERS[:, i]) for i in (0, 1))
+        return self.frame.to_world([u, v, 1.0])
+
+    def vel(self, t):
+        return (self.pos(t + 0.05) - self.pos(t)) / 0.05
+
+
+def fly(traj, opening=None, bounds=BOUNDS, **kwargs):
     """Closed loop where the drone is exactly at the planned next state. Returns positions (P, 3)."""
     mpc = CascadeController(DroneModel.CF2X, horizon=30, dt=0.1)
-    reference_tracking.apply(mpc, traj, BOUNDS)
+    reference_tracking.apply(mpc, traj, bounds)
     if opening is not None:
-        corridor.apply(mpc, opening, R, 0.8, BOUNDS, aim_margin=R + 0.1, detect=4.0,
+        corridor.apply(mpc, opening, R, 0.8, bounds, aim_margin=R + 0.1, detect=4.0,
                        goal=traj.pos(traj.T), **kwargs)
     state, path = np.concatenate([traj.pos(0), traj.vel(0)]), []
     for i in range(int((traj.T + 3.0) / mpc.dt)):
@@ -83,3 +102,34 @@ def test_yaw_zero_gives_the_same_path_as_the_world_frame():
     in_world = WallOpening(o.x_front + X, o.x_back + X, o.y_lo + Y, o.y_hi + Y, o.z_lo, o.z_hi)
     traj = StraightReference(frame)
     assert np.allclose(fly(traj, o, frame=frame), fly(traj, in_world), atol=5e-3)
+
+
+@pytest.mark.parametrize("yaw_deg", [0, -55])
+def test_wall_acts_only_around_its_opening(yaw_deg):
+    """Route that crosses the plane of the wall elsewhere, before and after the passage."""
+    window = make_window(np.radians(yaw_deg))
+    frame = ObstacleFrame(window.x, window.y, window.yaw)
+    traj = TurningReference(frame)
+    bounds = np.array([(-30.0, -30.0, 0.0), (30.0, 30.0, 4.0)])
+    path = fly(traj, window_opening(window), bounds, frame=frame, leave=2.0, lateral=1.5)
+    assert clearance(path, window) >= R - 0.01
+    assert np.linalg.norm(path[-1] - traj.pos(traj.T)) < 0.1
+
+    # same path as without the wall before it is seen (1 s kept for the MPC horizon and
+    # the start) and once back on the reference
+    free = fly(traj, None, bounds)
+    error = np.linalg.norm(path - free, axis=1)
+    u, v = frame.to_local(path)[:, :2].T
+    on_wall_leg = np.abs(v) < 1.5
+    first = np.argmax(on_wall_leg & (u > -4.0))
+    assert error[:first].max() < 0.01
+    assert error[np.argmax(on_wall_leg & (u > 5.0)):].max() < 0.1
+
+
+def test_without_lateral_the_drone_stays_behind_the_wall_plane():
+    window = make_window(0.0)
+    frame = ObstacleFrame(window.x, window.y, window.yaw)
+    traj = TurningReference(frame)
+    bounds = np.array([(-30.0, -30.0, 0.0), (30.0, 30.0, 4.0)])
+    path = fly(traj, window_opening(window), bounds, frame=frame, leave=2.0)
+    assert np.linalg.norm(path[-1] - traj.pos(traj.T)) > 1.0
