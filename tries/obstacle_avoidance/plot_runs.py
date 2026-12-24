@@ -1,7 +1,7 @@
-"""Plot and numbers of one run of tries/try_window_mpc.py (read from its saved .npz).
+"""Plot and numbers of one run of tries/obstacle_avoidance/run.py (read from its saved .npz).
 
-    uv run python tries/plot_window_run.py results/window_guided_a5_l5.npz [--no-show]
-    uv run python tries/plot_window_run.py run1.npz run2.npz run3.npz   # compare up to 4 runs
+    uv run python tries/obstacle_avoidance/plot_runs.py results/corridor_window_w1.npz [--no-show]
+    uv run python tries/obstacle_avoidance/plot_runs.py run1.npz run2.npz run3.npz   # compare up to 4 runs
 
 Shows where the drone went compared with the reference and with what the MPC aimed at
 (the target the MPC tracked), plus how far the real drone is from the MPC's own plan.
@@ -18,7 +18,6 @@ DRONE_COLOR, TARGET_COLOR = "#257de0", "#f47230"   # blue: drone, orange: MPC ta
 RUN_COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600"]   # one colour per run when comparing
 REF_COLOR, WALL_COLOR = "0.45", "0.25"
 BOX_NAMES = {0: "BEFORE", 1: "THROUGH", 2: "AFTER"}                       # rules/corridor.py
-ZONE_NAMES = {-1: "off", 0: "funnel", 1: "in the wall", 2: "exit funnel"}  # rules/funnel.py
 BACK_TOL = 0.10   # [m] "back on the reference line" = within this distance in y and z
 
 
@@ -29,6 +28,29 @@ def wall_distance(pos, opening):
     inside_hole = (pos[:, 1] > y_lo) & (pos[:, 1] < y_hi) & (pos[:, 2] > z_lo) & (pos[:, 2] < z_hi)
     edge = np.minimum.reduce([pos[:, 1] - y_lo, y_hi - pos[:, 1], pos[:, 2] - z_lo, z_hi - pos[:, 2]])
     return np.hypot(dx, np.where(inside_hole, edge, 0.0))
+
+
+def openings_of(d):
+    """(n_walls, 6) array of the walls of a run (older runs saved only one wall, as 'opening')."""
+    return np.atleast_2d(d["openings"]) if "openings" in d.files else np.atleast_2d(d["opening"])
+
+
+def walls_distance(pos, openings):
+    """Distance [m] from points (n, 3) to the nearest of several walls."""
+    return np.min([wall_distance(pos, o) for o in openings], axis=0)
+
+
+def crossing(pos, opening):
+    """Index of the first sample at or past the middle of the wall, or None if never reached."""
+    x_mid = (opening[0] + opening[1]) / 2
+    return int(np.argmax(pos[:, 0] >= x_mid)) if (pos[:, 0] >= x_mid).any() else None
+
+
+def side_sign(pos, ref, i):
+    """+1 or -1 per axis (y, z): the side of the reference line the detour is on at sample i, so
+    that "negative = past the reference line" holds for a hole on either side (+1 if no detour)."""
+    side = pos[i, 1:] - ref[i, 1:]
+    return np.where(np.abs(side) < 0.05, 1.0, np.sign(side))
 
 
 def forward_fill(a):
@@ -43,23 +65,30 @@ def forward_fill(a):
 def numbers(d):
     """Dictionary of the numbers that describe the run."""
     t, pos, ref = d["t"], d["pos"], d["ref"]
-    opening, r = d["opening"], float(d["r"])
-    x_front, x_back, y_lo, y_hi, z_lo, z_hi = opening
+    openings, r = openings_of(d), float(d["r"])
     out = {}
     out["mode"] = str(d["mode"])
-    out["distance to wall: smallest [m]"] = f"{wall_distance(pos, opening).min():+.3f}   (need >= {r:.3f})"
+    out["distance to wall: smallest [m]"] = f"{walls_distance(pos, openings).min():+.3f}   (need >= {r:.3f})"
 
-    i_cross = np.argmax(pos[:, 0] >= (x_front + x_back) / 2) if (pos[:, 0] >= x_front).any() else None
-    if i_cross is None:
-        out["crossing"] = "the drone never reached the wall"
-    else:
+    i_cross = None
+    for n, opening in enumerate(openings):
+        x_front, x_back, y_lo, y_hi, z_lo, z_hi = opening
+        name = f"wall {n + 1} " if len(openings) > 1 else ""
+        i = crossing(pos, opening)
+        if i is None:
+            out[f"{name}crossing"] = "the drone never reached the wall"
+            i_cross = None
+            break
+        i_cross = i
         y, z = pos[i_cross, 1], pos[i_cross, 2]
         margin = min(y - y_lo, y_hi - y, z - z_lo, z_hi - z)
-        out["crossing: time [s]"] = f"{t[i_cross]:.2f}   (reference is at the wall at {t[np.argmax(ref[:, 0] >= (x_front + x_back) / 2)]:.2f} s)"
-        out["crossing: y, z [m]"] = f"{y:.2f}, {z:.2f}   (hole centre {(y_lo + y_hi) / 2:.2f}, {(z_lo + z_hi) / 2:.2f})"
-        out["crossing: gap to hole edge [m]"] = f"{margin:.3f}   (need >= {r:.3f})"
+        out[f"{name}crossing: time [s]"] = f"{t[i_cross]:.2f}   (reference is at the wall at {t[np.argmax(ref[:, 0] >= (x_front + x_back) / 2)]:.2f} s)"
+        out[f"{name}crossing: y, z [m]"] = f"{y:.2f}, {z:.2f}   (hole centre {(y_lo + y_hi) / 2:.2f}, {(z_lo + z_hi) / 2:.2f})"
+        out[f"{name}crossing: gap to hole edge [m]"] = f"{margin:.3f}   (need >= {r:.3f})"
+    if i_cross is not None:   # after the LAST wall
         after = slice(i_cross, None)
-        dy, dz = pos[after, 1] - ref[after, 1], pos[after, 2] - ref[after, 2]
+        sy, sz = side_sign(pos, ref, i_cross)
+        dy, dz = sy * (pos[after, 1] - ref[after, 1]), sz * (pos[after, 2] - ref[after, 2])
         out["after the wall: lowest y - ref [m]"] = f"{dy.min():+.2f}   (negative = past the reference line)"
         out["after the wall: lowest z - ref [m]"] = f"{dz.min():+.2f}   (negative = below the reference line)"
         near = (np.abs(dy) < BACK_TOL) & (np.abs(dz) < BACK_TOL)
@@ -74,9 +103,11 @@ def numbers(d):
         out["drone vs MPC plan after 0.1 s: mean / max [m]"] = f"{err[:, 1].mean():.3f} / {err[:, 1].max():.3f}"
     out["largest slack used [m]"] = f"{np.nanmax(d['slack']):.4f}   (0 = the wall limits were never broken)"
     box = d["box"].astype(int)
-    names = ZONE_NAMES if "funnel" in str(d["mode"]) else BOX_NAMES
-    changes = [f"{names.get(int(b), b)} @ {t[i]:.1f} s" for i, b in enumerate(box)
-               if i == 0 or b != box[i - 1]]
+    wall = d["wall"].astype(int) if "wall" in d.files else np.zeros_like(box)
+    names = BOX_NAMES
+    prefix = (lambda w: f"w{w + 1} ") if len(openings) > 1 else (lambda w: "")
+    changes = [f"{prefix(wall[i])}{names.get(int(b), b)} @ {t[i]:.1f} s" for i, b in enumerate(box)
+               if i == 0 or b != box[i - 1] or wall[i] != wall[i - 1]]
     out["region of step 1"] = " -> ".join(changes)
     return out
 
@@ -105,14 +136,15 @@ def draw_wall(ax, opening, horizontal, lo, hi, span):
 def make_figure(d):
     t, pos, ref, vel = d["t"], d["pos"], d["ref"], d["vel"]
     target = forward_fill(d["target"])
-    opening, r = d["opening"], float(d["r"])
-    x_front, x_back = opening[0], opening[1]
+    openings, r = openings_of(d), float(d["r"])
+    x_front, x_back = openings[0][0], openings[-1][1]   # first wall's front, last wall's back
     x_lo, x_hi = x_front - 10.0, min(x_back + 12.0, max(pos[:, 0].max() + 1.0, x_back + 4.0))
     fig, axes = plt.subplots(2, 3, figsize=(17, 8.5))
     wall_band = dict(color="0.85", zorder=0)
 
     ax = axes[0, 0]   # top view
-    draw_wall(ax, opening, True, -3.0, 3.0, "y")
+    for opening in openings:
+        draw_wall(ax, opening, True, -3.0, 3.0, "y")
     ax.plot(ref[:, 0], ref[:, 1], "--", color=REF_COLOR, lw=1.2, label="reference")
     ax.plot(target[:, 0], target[:, 1], ":", color=TARGET_COLOR, lw=1.5, label="MPC target")
     ax.plot(pos[:, 0], pos[:, 1], color=DRONE_COLOR, lw=2, label="drone")
@@ -120,14 +152,16 @@ def make_figure(d):
     ax.legend(loc="upper left", fontsize=8)
 
     ax = axes[0, 1]   # side view
-    draw_wall(ax, opening, True, 0.0, 3.0, "z")
+    for opening in openings:
+        draw_wall(ax, opening, True, 0.0, 3.0, "z")
     ax.plot(ref[:, 0], ref[:, 2], "--", color=REF_COLOR, lw=1.2)
     ax.plot(target[:, 0], target[:, 2], ":", color=TARGET_COLOR, lw=1.5)
     ax.plot(pos[:, 0], pos[:, 2], color=DRONE_COLOR, lw=2)
     ax.set(title="side view (x, z)", xlabel="x [m]", ylabel="z [m]", xlim=(x_lo, x_hi), ylim=(0, 3))
 
     ax = axes[0, 2]   # offset from the reference
-    ax.axvspan(x_front, x_back, **wall_band)
+    for opening in openings:
+        ax.axvspan(opening[0], opening[1], **wall_band)
     ax.axhline(0, color=REF_COLOR, lw=1)
     ax.plot(pos[:, 0], pos[:, 1] - ref[:, 1], color=DRONE_COLOR, lw=2, label="drone y - reference y")
     ax.plot(pos[:, 0], pos[:, 2] - ref[:, 2], color=DRONE_COLOR, lw=2, ls="--", label="drone z - reference z")
@@ -138,7 +172,8 @@ def make_figure(d):
     ax.legend(loc="upper left", fontsize=7)
 
     ax = axes[1, 0]   # speed
-    ax.axvspan(x_front, x_back, **wall_band)
+    for opening in openings:
+        ax.axvspan(opening[0], opening[1], **wall_band)
     ax.plot(pos[:, 0], np.linalg.norm(vel, axis=1), color=DRONE_COLOR, lw=2)
     ax.plot(ref[:, 0], np.r_[0, np.linalg.norm(np.diff(ref, axis=0), axis=1) / np.diff(t)], "--", color=REF_COLOR, lw=1.2,
             label="reference speed")
@@ -146,8 +181,9 @@ def make_figure(d):
     ax.legend(loc="upper left", fontsize=8)
 
     ax = axes[1, 1]   # distance to the wall and tracking error
-    ax.axvspan(x_front, x_back, **wall_band)
-    ax.plot(pos[:, 0], np.minimum(wall_distance(pos, opening), 1.5), color=DRONE_COLOR, lw=2, label="distance to wall")
+    for opening in openings:
+        ax.axvspan(opening[0], opening[1], **wall_band)
+    ax.plot(pos[:, 0], np.minimum(walls_distance(pos, openings), 1.5), color=DRONE_COLOR, lw=2, label="distance to wall")
     ax.axhline(r, color=TARGET_COLOR, lw=1.2, ls="--", label=f"needed: r = {r:.3f}")
     err = plan_error(d)
     if len(err):
@@ -160,23 +196,28 @@ def make_figure(d):
     ax.axis("off")
     lines = [f"{k}: {v}" for k, v in numbers(d).items()]
     ax.text(0.0, 1.0, "\n".join(lines), va="top", ha="left", family="monospace", fontsize=7.5, wrap=True)
-    fig.suptitle(f"window test, mode {d['mode']}   (grey = wall, blue = drone, orange = what the MPC aimed at)")
+    fig.suptitle(f"run {d['mode']}   (grey = wall, blue = drone, orange = what the MPC aimed at)")
     fig.tight_layout()
     return fig
 
 
 def summary_row(d):
     """The numbers of one run as floats, for the comparison table."""
-    pos, ref, opening = d["pos"], d["ref"], d["opening"]
-    x_front, x_back, y_lo, y_hi, z_lo, z_hi = opening
-    k = np.argmax(pos[:, 0] >= (x_front + x_back) / 2)
-    y, z = pos[k, 1], pos[k, 2]
-    dy, dz = pos[k:, 1] - ref[k:, 1], pos[k:, 2] - ref[k:, 2]
+    pos, ref, openings = d["pos"], d["ref"], openings_of(d)
+    gaps = []
+    for opening in openings:   # gap to the hole edge at each crossing
+        _, _, y_lo, y_hi, z_lo, z_hi = opening
+        k = crossing(pos, opening) or 0
+        y, z = pos[k, 1], pos[k, 2]
+        gaps.append(min(y - y_lo, y_hi - y, z - z_lo, z_hi - z))
+    x_back = openings[-1][1]   # "after the wall" = after the LAST wall
+    sy, sz = side_sign(pos, ref, k)
+    dy, dz = sy * (pos[k:, 1] - ref[k:, 1]), sz * (pos[k:, 2] - ref[k:, 2])
     near = (np.abs(dy) < BACK_TOL) & (np.abs(dz) < BACK_TOL)
     stay = next((j for j in range(len(near)) if near[j:].all()), None)
     err = plan_error(d)
-    return {"distance to wall": wall_distance(pos, opening).min(),
-            "gap to hole edge": min(y - y_lo, y_hi - y, z - z_lo, z_hi - z),
+    return {"distance to wall": walls_distance(pos, openings).min(),
+            "gap to hole edge": min(gaps),
             "lowest y-ref": dy.min(), "lowest z-ref": dz.min(),
             "m back on line": pos[k + stay, 0] - x_back if stay is not None else np.nan,
             "max speed": np.linalg.norm(d["vel"], axis=1).max(),
@@ -186,7 +227,7 @@ def summary_row(d):
 
 def compare(files, data):
     """Table in the terminal and overlay figure of several runs."""
-    names = [os.path.splitext(os.path.basename(f))[0].replace("window_", "") for f in files]
+    names = [os.path.splitext(os.path.basename(f))[0] for f in files]
     rows = [summary_row(d) for d in data]
     width = max(len(n) for n in names) + 2
     cols = list(rows[0])
@@ -195,7 +236,7 @@ def compare(files, data):
         print(f"{n:{width}s}" + "".join(f"{r[c]:18.3f}" for c in cols))
     print("(distance to wall and gap to hole edge need >= r; lowest y-ref, z-ref: negative = past the reference line)")
 
-    opening = data[0]["opening"]
+    openings = openings_of(data[0])
     fig = plt.figure(figsize=(17, 7.5))
     grid = fig.add_gridspec(2, 3, height_ratios=[3.2, 1.0])
     axes = [fig.add_subplot(grid[0, i]) for i in range(3)]
@@ -211,12 +252,13 @@ def compare(files, data):
               ("z offset from the reference [m]", lambda d: d["pos"][:, 2] - d["ref"][:, 2]),
               ("speed [m/s]", lambda d: np.linalg.norm(d["vel"], axis=1))]
     for ax, (title, fn) in zip(axes, panels):
-        ax.axvspan(opening[0], opening[1], color="0.85", zorder=0)
+        for opening in openings:
+            ax.axvspan(opening[0], opening[1], color="0.85", zorder=0)
         if "offset" in title:
             ax.axhline(0, color=REF_COLOR, lw=0.8)
         for i, (n, d) in enumerate(zip(names, data)):
             ax.plot(d["pos"][:, 0], fn(d), color=RUN_COLORS[i], lw=2, label=n)
-        ax.set(title=title, xlabel="x [m]", xlim=(opening[0] - 10, opening[1] + 12))
+        ax.set(title=title, xlabel="x [m]", xlim=(openings[0][0] - 10, openings[-1][1] + 12))
     axes[0].legend(loc="upper left", fontsize=8)
     fig.tight_layout()
     return fig
@@ -224,7 +266,7 @@ def compare(files, data):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("files", nargs="+", help=".npz saved by tries/try_window_mpc.py (1 to 4)")
+    parser.add_argument("files", nargs="+", help=".npz saved by tries/obstacle_avoidance/run.py (1 to 4)")
     parser.add_argument("--no-show", action="store_true")
     args = parser.parse_args()
     data = [np.load(f) for f in args.files[:4]]
@@ -235,7 +277,7 @@ if __name__ == "__main__":
         png = os.path.splitext(args.files[0])[0] + ".png"
     else:
         figure = compare(args.files[:4], data)
-        png = os.path.join(os.path.dirname(args.files[0]), "window_compare.png")
+        png = os.path.join(os.path.dirname(args.files[0]), "compare.png")
     figure.savefig(png, dpi=130)
     print(f"saved {png}")
     if not args.no_show:

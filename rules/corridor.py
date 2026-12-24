@@ -47,6 +47,18 @@ if TYPE_CHECKING:
 # Without reference_tracking the rule works as before, on the single target point xtarget.
 
 
+# SEVERAL WALLS (`opening` can be a list of WallOpening): every wall has its own three boxes and
+# its own current box, chosen as above. The drone must be inside the current box of EVERY wall at
+# once, i.e. inside their intersection, which is again a box (largest lower corner, smallest upper
+# corner), so the constraint and the slack are the same as for one wall. Before wall 2 is seen its
+# box is the whole arena, so it changes nothing. The walls must be far enough apart that the AFTER
+# box of one and the BEFORE box of the next leave room between them (about 2 (r + L) + thickness).
+# Guidance with several walls (my own rule, not from a paper): each seen wall pulls a reference point
+# toward its own aim point with its own weight. Inside a wall's opening zone (weight 1) that wall
+# alone decides; where two fades overlap, the two pulls are averaged, so the reference moves
+# smoothly from one hole to the next.
+
+
 # EVERY FUNCTION MUST HAVE ctrl and step as arguments
 # lo − s_k  ≤  p_k  ≤  hi + s_k     s_k ≥ 0
 # p_k = predicted position
@@ -94,20 +106,8 @@ def guidance_weight(x, entry_x, exit_x, approach, leave):
     return float(np.clip(1.0 - max(before, after), 0.0, 1.0))
 
 
-def apply(
-    ctrl: "ControllerTemplate",
-    opening,        # the wall and hole (WallOpening)
-    r: float,       # drone radius + margin
-    L: float,       # overlap between boxes
-    bounds,         # arena
-    guidance: bool = True,      # whether to move the reference toward the hole
-    penalty: float = 1e2,       # weight of the slack
-    approach: float = 5.0,      # [m] the y-z shift of the target fades in over this distance
-    leave: float = 5.0,         # [m] and out over this one after the opening
-    aim_margin: float = 0.5,    # [m] aim at least this far from the edges of the opening (at most to its middle)
-    detect: float = np.inf,     # [m] the wall is only known to the MPC once its front is this close (inf: always)
-) -> None:
-    """opening: WallOpening; r: inflation [m]; L: overlap length [m]; bounds: (2, 3) arena."""
+def wall_data(opening, r, L, bounds, aim_margin):
+    """Boxes, aim limits and entry/exit x of ONE wall (see apply)."""
     boxes = corridor_boxes(opening, r, L, bounds)
     # y-z limits of the aim point: the opening shrunk by aim_margin (never past its middle)
     hole_lo = np.array([opening.y_lo, opening.z_lo])
@@ -118,30 +118,69 @@ def apply(
     aim_lo, aim_hi = hole_lo + m, hole_hi - m
     entry_x = opening.x_front - r - L / 2  # middle of the overlap before the opening
     exit_x = opening.x_back + r + L / 2  # middle of the overlap after the opening
+    return dict(opening=opening, boxes=boxes, aim_lo=aim_lo, aim_hi=aim_hi,
+                entry_x=entry_x, exit_x=exit_x, box=0, seen=False)
+
+
+def pull(P_yz, weights, walls):
+    """y-z of one reference point after the pull of the seen walls (see SEVERAL WALLS above).
+    weights: one weight per wall (0 for a wall that is not seen or too far)."""
+    if max(weights, default=0.0) >= 1.0:  # inside a wall's opening zone: that wall alone decides
+        j = int(np.argmax(weights))
+        return np.clip(P_yz, walls[j]["aim_lo"], walls[j]["aim_hi"])
+    shift = sum(w * (np.clip(P_yz, wall["aim_lo"], wall["aim_hi"]) - P_yz) for w, wall in zip(weights, walls))
+    return P_yz + shift / max(1.0, sum(weights))   # one wall: (1 - w) P + w aim, as before
+
+
+def apply(
+    ctrl: "ControllerTemplate",
+    opening,        # the wall and hole (WallOpening), or a list of them (several walls)
+    r: float,       # drone radius + margin
+    L: float,       # overlap between boxes
+    bounds,         # arena
+    guidance: bool = True,      # whether to move the reference toward the hole
+    penalty: float = 1e2,       # weight of the slack
+    approach: float = 5.0,      # [m] the y-z shift of the target fades in over this distance
+    leave: float = 5.0,         # [m] and out over this one after the opening
+    aim_margin: float = 0.5,    # [m] aim at least this far from the edges of the opening (at most to its middle)
+    detect: float = np.inf,     # [m] the wall is only known to the MPC once its front is this close (inf: always)
+    goal=None,                  # final point of the global reference: the fade-out ends there at the latest
+) -> None:
+    """opening: WallOpening or list of them; r: inflation [m]; L: overlap length [m]; bounds: (2, 3) arena."""
+    openings = list(opening) if isinstance(opening, (list, tuple)) else [opening]
+    walls = [wall_data(o, r, L, bounds, aim_margin) for o in openings]
+    for wall in walls:  # a wall close to the goal: the fade-out must be over at the goal, or the drone stops off it
+        wall["leave"] = leave if goal is None else float(np.clip(goal[0] - wall["exit_x"], 0.5, leave))
+    arena_lo, arena_hi = np.asarray(bounds[0], float), np.asarray(bounds[1], float)
     
     # empty slots for box corners -> box_constraint()
     ctrl.corridor_lo = cp.Parameter((3, ctrl.horizon + 1))
     ctrl.corridor_hi = cp.Parameter((3, ctrl.horizon + 1))
     ctrl.corridor_box = 0  # index of the box in use, for logging
+    ctrl.corridor_wall = 0  # several walls: the wall that box belongs to (first wall not passed yet)
 
     # created inside apply
     def update(ctrl):
         # drone current pos
         p0 = ctrl.x0.value[0:3]
-        # check if drone is within detectable range
-        # Front face x - drone x ≤ detect
-        seen = opening.x_front - p0[0] <= detect  # False: wall not visible yet
-        # if detectable find current box
-        # if not 0
-        i = current_box(boxes, p0, ctrl.corridor_box) if seen else 0
-        # corners
-        # if not seen corners == arena
-        lo, hi = boxes[i] if seen else (np.asarray(bounds[0], float), np.asarray(bounds[1], float))
+        lo, hi = arena_lo.copy(), arena_hi.copy()
+        for wall in walls:
+            # check if drone is within detectable range
+            # Front face x - drone x ≤ detect
+            wall["seen"] = wall["opening"].x_front - p0[0] <= detect  # False: wall not visible yet
+            # if detectable find current box
+            # if not 0
+            wall["box"] = current_box(wall["boxes"], p0, wall["box"]) if wall["seen"] else 0
+            # corners
+            # if not seen corners == arena
+            w_lo, w_hi = wall["boxes"][wall["box"]] if wall["seen"] else (arena_lo, arena_hi)
+            lo, hi = np.maximum(lo, w_lo), np.minimum(hi, w_hi)  # inside the box of EVERY wall
         # copy corners into all cols, so every step gets same box
         ctrl.corridor_lo.value = np.tile(lo[:, None], (1, ctrl.horizon + 1))
         ctrl.corridor_hi.value = np.tile(hi[:, None], (1, ctrl.horizon + 1))
         # remember box
-        ctrl.corridor_box = i
+        ctrl.corridor_wall = next((j for j, wall in enumerate(walls) if wall["box"] != 2), len(walls) - 1)
+        ctrl.corridor_box = walls[ctrl.corridor_wall]["box"]
         # is reference_tracking.py in use, and has it already filled its reference?
         # IT runs first, so yes
         if getattr(ctrl, "ref_pos", None) is not None and ctrl.ref_pos.value is not None:
@@ -152,9 +191,10 @@ def apply(
             P = np.array(ctrl.ref_pos.value, dtype=float)
             # loop over horizon
             for k in range(P.shape[1]):
-                if guidance and seen:
-                    w = guidance_weight(P[0, k], entry_x, exit_x, approach, leave)
-                    P[1:, k] = (1.0 - w) * P[1:, k] + w * np.clip(P[1:, k], aim_lo, aim_hi)
+                if guidance:
+                    weights = [guidance_weight(P[0, k], wall["entry_x"], wall["exit_x"], approach, wall["leave"])
+                               if wall["seen"] else 0.0 for wall in walls]
+                    P[1:, k] = pull(P[1:, k], weights, walls)
                 P[:, k] = np.clip(P[:, k], lo, hi)  # never ask for a point outside the box
             ctrl.ref_pos.value = P
             ctrl.xtarget.value = P[:, 0]
@@ -162,16 +202,20 @@ def apply(
         # only runs with --cost point
         # ORIGINAL: one target point for the whole horizon (rules/basic_target.py)
         target = np.array(ctrl.xtarget.value, dtype=float)
-        if guidance and seen:
-            # 1 from the entry to the exit of the opening, fading to 0 over `approach` metres
-            # before the entry and `leave` metres after the exit (a sudden jump back to the
-            # reference makes the drone swing past it). After the exit the fade is over at
-            # the latest when the target is reached, or the drone would stop short of it.
-            before = max(entry_x - p0[0], 0.0) / approach
-            after = max(p0[0] - exit_x, 0.0) / np.clip(target[0] - exit_x, 0.5, leave)
-            w = 1.0 if i == 1 else np.clip(1.0 - max(before, after), 0.0, 1.0)
-            aim = np.clip(target[1:], aim_lo, aim_hi)
-            target[1:] = (1.0 - w) * target[1:] + w * aim
+        if guidance:
+            weights = []
+            for wall in walls:
+                if not wall["seen"]:
+                    weights.append(0.0)
+                    continue
+                # 1 from the entry to the exit of the opening, fading to 0 over `approach` metres
+                # before the entry and `leave` metres after the exit (a sudden jump back to the
+                # reference makes the drone swing past it). After the exit the fade is over at
+                # the latest when the target is reached, or the drone would stop short of it.
+                before = max(wall["entry_x"] - p0[0], 0.0) / approach
+                after = max(p0[0] - wall["exit_x"], 0.0) / np.clip(target[0] - wall["exit_x"], 0.5, leave)
+                weights.append(1.0 if wall["box"] == 1 else float(np.clip(1.0 - max(before, after), 0.0, 1.0)))
+            target[1:] = pull(target[1:], weights, walls)
         # A target outside the box can only be reached by breaking the limits: the drone
         # would push against them. Aim at the closest point of the box instead.
         ctrl.xtarget.value = np.clip(target, lo, hi)

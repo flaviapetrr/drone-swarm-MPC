@@ -1,9 +1,13 @@
 """example: one drone follows the global path and avoids a hidden wall with a hole.
 
 Shows only what is needed to use the obstacle avoidance (rules/reference_tracking.py +
-rules/corridor.py) in a PyBullet loop. For logging, options and plots see tries/try_window_mpc.py.
+rules/corridor.py) in a PyBullet loop. For logging, options and plots see tries/obstacle_avoidance/run.py.
+Several walls: pass a list of WallOpening instead of one. Other methods: replace the corridor.apply line by
+    regions_miqp.apply(mpc, opening, R, L, world.bounds, detect=4.0, penalty=1e6,
+                       solver=cvxpy.GUROBI, solver_options={"TimeLimit": 3.0})
+with horizon=10, dt=0.3 in the controller (see config.py).
 
-Run from the repo root:  uv run python tries/example_obstacle_avoidance.py
+Run from the repo root:  uv run python examples/example_obstacle_avoidance.py
 """
 
 import os
@@ -52,7 +56,7 @@ mpc = CascadeController(DroneModel.CF2X, horizon=30, dt=0.1)
 # corridor
 # before the first solve
 reference_tracking.apply(mpc, traj, world.bounds)
-corridor.apply(mpc, opening, R, L, world.bounds, aim_margin=R + 0.1, detect=4.0)
+corridor.apply(mpc, opening, R, L, world.bounds, aim_margin=R + 0.1, detect=4.0, goal=traj.pos(traj.T))
 
 # loop
 obs, _ = env.reset()
