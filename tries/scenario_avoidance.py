@@ -1,15 +1,16 @@
-"""One drone on a generated world: it follows the global trajectory and avoids the hidden windows.
+"""One drone on a generated world: it follows the global trajectory and avoids the hidden obstacles.
 
 The scenario (known world, reference, hidden obstacles) comes from planning/scenario.py. The
 cascade MPC tracks the reference (rules/reference_tracking.py) and rules/corridor.py takes it
-through the hole of the window, in the frame of the wall.
+through the openings of one obstacle at a time, in the frame of that obstacle.
 
-For now ONLY the first hidden window is kept: the other hidden obstacles are not spawned.
+Handled: windows and vertical S. Serpentines are not handled yet: they are not spawned.
 
 Run from the repo root:
     python tries/scenario_avoidance.py [--seed 0] [--no-gui]
-    python tries/scenario_avoidance.py --no-avoidance      # comparison: the drone hits the window
-The flight is saved in results/scenario_seed<seed>[_no_avoidance].npz.
+    python tries/scenario_avoidance.py --only window       # keep only the hidden windows
+    python tries/scenario_avoidance.py --no-avoidance      # comparison: the drone hits the obstacles
+The flight is saved in results/scenario_seed<seed>[_<only>][_no_avoidance].npz.
 """
 
 import argparse
@@ -25,7 +26,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from gym_pybullet_drones.utils.enums import DroneModel, Physics
 from gym_pybullet_drones.utils.utils import sync
 
-from geometry.wall_geometry import ObstacleFrame, window_opening
+from geometry.wall_geometry import ObstacleFrame, vertical_s_openings, window_opening
 from planning.scenario import build_scenario
 from rules import corridor, reference_tracking
 from src.DRONE.drone_model import OurModel
@@ -45,11 +46,12 @@ R = cfg.R_DRONE + cfg.DELTA   # [m] distance the drone centre must keep from the
 AVOIDANCE = dict(             # settings of rules/corridor.py
     L=0.8,                    # [m] overlap between the boxes
     aim_margin=R + 0.1,       # [m] aim at least this far from the edges of the hole
-    detect=4.0,               # [m] the window is seen from this distance
-    approach=5.0,             # [m] the reference moves toward the hole over this distance
+    detect=4.0,               # [m] a wall is seen from this distance
+    approach=5.0,             # [m] the reference moves toward the opening over this distance
     leave=2.0,                # [m] and back to the global trajectory over this one
-    lateral=1.5,              # [m] the window only acts this close to its hole centre, sideways
+    lateral=1.5,              # [m] a wall only acts this close to its opening centre, sideways
 )
+OPENINGS = {"window": window_opening, "vertical_s": vertical_s_openings}   # hidden kind -> its openings
 
 CAM_DISTANCE, CAM_PITCH = 2.5, -45.0   # [m], [deg] camera behind the drone
 RESULTS_DIR = os.path.join(os.path.dirname(__file__), "..", "results")
@@ -70,18 +72,18 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--only", choices=OPENINGS, default=None, help="keep only this kind of obstacle")
     parser.add_argument("--no-avoidance", action="store_true", help="do not add the corridor rule")
     parser.add_argument("--no-gui", action="store_true")
     args = parser.parse_args()
 
     scenario = build_scenario(args.seed)
     world, traj = scenario.world, scenario.traj
-    hidden = [h for h in scenario.hidden if h.kind == "window"][:1]
+    hidden = [h for h in scenario.hidden if h.kind in OPENINGS and args.only in (None, h.kind)]
     if not hidden:
-        parser.error(f"seed {args.seed} has no hidden window")
-    window = hidden[0].obstacle
-    print(f"seed {args.seed}: reference T = {traj.T:.1f} s, window on leg {hidden[0].leg} "
-          f"(yaw {np.degrees(window.yaw):.0f} deg), reached at t = {hidden[0].t_in:.1f} s")
+        parser.error(f"seed {args.seed} has no such hidden obstacle")
+    print(f"seed {args.seed}: reference T = {traj.T:.1f} s, "
+          f"{len(hidden)} of {len(scenario.hidden)} hidden obstacles spawned")
 
     env = OurModel(drone_model=DRONE, num_drones=1,
                    initial_xyzs=traj.pos(0).reshape(1, 3), initial_rpys=np.zeros((1, 3)),
@@ -90,8 +92,10 @@ if __name__ == "__main__":
     mpc = CascadeController(DRONE, horizon=HORIZON, dt=MPC_DT)
     reference_tracking.apply(mpc, traj, world.bounds)   # first: corridor moves its reference
     if not args.no_avoidance:
-        corridor.apply(mpc, window_opening(window), R, bounds=world.bounds, goal=traj.pos(traj.T),
-                       frame=ObstacleFrame(window.x, window.y, window.yaw), **AVOIDANCE)
+        obstacles = [h.obstacle for h in hidden]
+        corridor.apply(mpc, [OPENINGS[h.kind](h.obstacle) for h in hidden], R, bounds=world.bounds,
+                       goal=traj.pos(traj.T), frame=[ObstacleFrame(o.x, o.y, o.yaw) for o in obstacles],
+                       **AVOIDANCE)
 
     t_log, path, slack, solve_ms, contacts, stopped = [], [], [], [], 0, None
     try:
@@ -136,20 +140,24 @@ if __name__ == "__main__":
     ref = np.array([traj.pos(t) for t in t_log])
     error = np.linalg.norm(path - ref, axis=1)
     known = world.obstacle_set().distance_lb(path)
-    wall = ObstacleSet(window.convex_parts()).distance_lb(path)
+    walls = np.array([ObstacleSet(h.obstacle.convex_parts()).distance_lb(path) for h in hidden])
     lag = time_lag(traj, t_log[::24], path[::24])
     if stopped:
         print(f"MPC STOPPED at {stopped}")
     print(f"distance to goal at the end: {np.linalg.norm(path[-1] - traj.pos(traj.T)):.2f} m")
     print(f"physics steps with contact: {contacts}/{len(path)}")
-    print(f"smallest distance (needed {R:.3f} m): window {wall.min():.3f} m at t = {t_log[wall.argmin()]:.1f} s, "
-          f"known walls {known.min():.3f} m at t = {t_log[known.argmin()]:.1f} s")
+    print(f"smallest distance (needed {R:.3f} m): known walls {known.min():.3f} m "
+          f"at t = {t_log[known.argmin()]:.1f} s")
+    for h, d in zip(hidden, walls):
+        print(f"    {h.kind} on leg {h.leg} (reference there at {h.t_in:.1f}-{h.t_out:.1f} s): "
+              f"{d.min():.3f} m at t = {t_log[d.argmin()]:.1f} s")
     print(f"distance from the reference: mean {error.mean():.3f} m, max {error.max():.3f} m "
           f"at t = {t_log[error.argmax()]:.1f} s")
     print(f"largest delay on the reference: {lag.max():.2f} s at t = {t_log[::24][lag.argmax()]:.1f} s")
     print(f"largest slack: {max(slack):.4f} m; MPC call: mean {np.mean(solve_ms):.1f} ms, "
           f"max after the first {max(solve_ms[1:]):.1f} ms")
     os.makedirs(RESULTS_DIR, exist_ok=True)
-    name = f"scenario_seed{args.seed}" + ("_no_avoidance" if args.no_avoidance else "")
+    name = (f"scenario_seed{args.seed}" + (f"_{args.only}" if args.only else "")
+            + ("_no_avoidance" if args.no_avoidance else ""))
     np.savez(os.path.join(RESULTS_DIR, name + ".npz"), t=t_log, pos=path, ref=ref,
-             known=known, window=wall, slack=slack)
+             known=known, hidden=walls, slack=slack)

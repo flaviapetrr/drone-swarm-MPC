@@ -45,13 +45,14 @@ class TurningReference:
 
     CORNERS = np.array([(6, -8), (-7, -8), (-7, 0), (7, 0), (7, 8), (-6, 8)], dtype=float)
 
-    def __init__(self, frame):
-        steps = np.linalg.norm(np.diff(self.CORNERS, axis=0), axis=1)
+    def __init__(self, frame, corners=CORNERS):
+        self.corners = np.asarray(corners, dtype=float)
+        steps = np.linalg.norm(np.diff(self.corners, axis=0), axis=1)
         self.frame, self.times = frame, np.concatenate([[0.0], np.cumsum(steps)]) / SPEED
         self.T = self.times[-1]
 
     def pos(self, t):
-        u, v = (np.interp(t, self.times, self.CORNERS[:, i]) for i in (0, 1))
+        u, v = (np.interp(t, self.times, self.corners[:, i]) for i in (0, 1))
         return self.frame.to_world([u, v, 1.0])
 
     def vel(self, t):
@@ -148,3 +149,25 @@ def test_flies_through_a_vertical_s(count, spacing, yaw_deg):
     path = fly(traj, vertical_s_openings(bars), frame=frame, leave=2.0, lateral=1.5)
     assert clearance(path, bars) >= R - 0.01
     assert np.linalg.norm(path[-1] - traj.pos(traj.T)) < 0.1
+
+
+def test_two_obstacles_with_different_orientations():
+    """Window along x, then a turn and a vertical S along y: one acts at a time, then it is deleted."""
+    window = WindowWall(x=0.0, y=0.0, yaw=0.0, left=1.3, right=1.3, anchor=0.05, height=4.0, thickness=0.1,
+                        hole_width=1.0, hole_height=1.0, hole_offset=0.7, hole_z=2.0)
+    bars = VerticalS(x=8.0, y=9.0, yaw=np.pi / 2, left=1.3, right=1.3, anchor=0.05, height=4.0,
+                     thickness=0.1, low_top=2.2, high_bottom=0.9, spacing=1.5, count=3)
+    frames = [ObstacleFrame(o.x, o.y, o.yaw) for o in (window, bars)]
+    traj = TurningReference(ObstacleFrame(), [(-7, 0), (8, 0), (8, 18)])
+    path = fly(traj, [window_opening(window), vertical_s_openings(bars)],
+               np.array([(-30.0, -30.0, 0.0), (30.0, 30.0, 4.0)]), frame=frames, leave=2.0, lateral=1.5)
+    assert clearance(path, window) >= R - 0.01
+    assert clearance(path, bars) >= R - 0.01
+    assert np.linalg.norm(path[-1] - traj.pos(traj.T)) < 0.1
+
+
+def test_several_frames_need_lateral():
+    mpc = CascadeController(DroneModel.CF2X, horizon=5, dt=0.1)
+    o = window_opening(make_window(0.0))
+    with pytest.raises(ValueError, match="lateral"):
+        corridor.apply(mpc, [o, o], R, 0.8, BOUNDS, frame=[ObstacleFrame(), ObstacleFrame(yaw=1.0)])

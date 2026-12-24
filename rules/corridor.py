@@ -64,7 +64,7 @@ if TYPE_CHECKING:
 # limits on p_local = R (p - origin), so they turn with the wall and the MPC stays a QP. Every "x"
 # below then means u and every "y" means v: the drone position and the reference are moved to this
 # frame at the start of update() and the reference is moved back to the world at its end.
-# All the walls of one call share the same frame. Without `frame` it is the world frame.
+# Without `frame` it is the world frame.
 
 
 # SWITCHING A WALL ON AND OFF (`lateral`): the BEFORE and AFTER boxes are half-spaces, so they also
@@ -78,6 +78,14 @@ if TYPE_CHECKING:
 # wall still gets away from it. Without `lateral` a wall that has been seen acts until the end.
 
 
+# SEVERAL OBSTACLES WITH DIFFERENT ORIENTATIONS (`frame` is a list, needs `lateral`): an obstacle is
+# one or more walls with the same frame (a window: 1 wall, a vertical S: one per bar). Boxes with
+# different orientations cannot be intersected into one box, so only ONE obstacle acts at a time:
+# the first one that is seen. Once all its walls are passed it is deleted, and the next obstacle can
+# take its place; in between there are only the arena limits. An obstacle seen while another one is
+# still acting has to wait, so they must be further apart than the return of the first one.
+
+
 # EVERY FUNCTION MUST HAVE ctrl and step as arguments
 # lo − s_k  ≤  R (p_k − origin)  ≤  hi + s_k     s_k ≥ 0
 # p_k = predicted position, R and origin = frame of the wall
@@ -85,8 +93,7 @@ if TYPE_CHECKING:
 # s_k = slack
 def box_constraint(ctrl: "ControllerTemplate", step: int):
     s = ctrl.slack("corridor", step)[0]  # one number: how far the limits are broken
-    frame = ctrl.corridor_frame
-    p_local = frame.R @ (ctrl.pos(step) - frame.origin)
+    p_local = ctrl.corridor_R @ ctrl.pos(step) - ctrl.corridor_offset  # R (p - origin)
     return [
         p_local >= ctrl.corridor_lo[:, step] - s,
         p_local <= ctrl.corridor_hi[:, step] + s,
@@ -164,6 +171,35 @@ def wall_data(opening, r, L, bounds, aim_margin):
                 box=0, seen=False, passed=False)
 
 
+def obstacle_data(frame, opening, r, L, bounds, aim_margin, leave, lateral, goal):
+    """One obstacle: its walls and the arena box, all in its frame (see apply)."""
+    bounds = frame.local_bounds(bounds)
+    goal = None if goal is None else frame.to_local(goal)
+    openings = list(opening) if isinstance(opening, (list, tuple)) else [opening]
+    walls = [wall_data(o, r, L, bounds, aim_margin) for o in openings]
+    for wall in walls:  # a wall close to the goal: the fade-out must be over at the goal, or the drone stops off it
+        wall["leave"] = leave if goal is None else float(np.clip(goal[0] - wall["exit_x"], 0.5, leave))
+        if np.isfinite(lateral) and goal is not None and (
+                goal[0] < wall["exit_x"] or side_distance(goal[1], wall, lateral) > 0):
+            wall["leave"] = leave  # the route turns after the wall: the goal is not right behind it
+    return dict(frame=frame, walls=walls, arena_lo=bounds[0].copy(), arena_hi=bounds[1].copy())
+
+
+def choose_obstacle(obstacles, current, p_world, detect, lateral):
+    """The obstacle that acts for the drone at p_world, or None (see SEVERAL OBSTACLES above).
+    Passed obstacles are deleted from the list `obstacles`."""
+    for obstacle in list(obstacles):
+        p = obstacle["frame"].to_local(p_world)
+        for wall in obstacle["walls"]:
+            update_seen(wall, p, detect, lateral)
+        if all(wall["passed"] for wall in obstacle["walls"]):
+            obstacles[:] = [o for o in obstacles if o is not obstacle]
+    seen = [o for o in obstacles if any(wall["seen"] for wall in o["walls"])]
+    if any(o is current for o in seen):
+        return current
+    return seen[0] if seen else None
+
+
 def pull(P_yz, weights, walls):
     """y-z of one reference point after the pull of the seen walls (see SEVERAL WALLS above).
     weights: one weight per wall (0 for a wall that is not seen or too far)."""
@@ -176,7 +212,8 @@ def pull(P_yz, weights, walls):
 
 def apply(
     ctrl: "ControllerTemplate",
-    opening,        # the wall and hole (WallOpening), or a list of them (several walls)
+    opening,        # the wall and hole (WallOpening), or a list of them (several walls);
+                    # with a list of frames: a list with one such entry per frame
     r: float,       # drone radius + margin
     L: float,       # overlap between boxes
     bounds,         # arena
@@ -187,25 +224,29 @@ def apply(
     aim_margin: float = 0.5,    # [m] aim at least this far from the edges of the opening (at most to its middle)
     detect: float = np.inf,     # [m] the wall is only known to the MPC once its front is this close (inf: always)
     goal=None,                  # final point of the global reference: the fade-out ends there at the latest
-    frame=None,                 # ObstacleFrame the openings are given in (None: world frame)
+    frame=None,                 # ObstacleFrame the openings are given in (None: world frame), or a list of
+                                #     them: one per obstacle (see SEVERAL OBSTACLES above)
     lateral: float = np.inf,    # [m] a wall only acts within this distance of its hole centre along y, and is
                                 #     switched off after the passage (inf: it acts until the end)
 ) -> None:
     """opening: WallOpening or list of them; r: inflation [m]; L: overlap length [m]; bounds: (2, 3) arena.
     bounds and goal are always in the world frame, the openings in `frame`."""
-    frame = ObstacleFrame() if frame is None else frame
-    ctrl.corridor_frame = frame
-    bounds = frame.local_bounds(bounds)
-    goal = None if goal is None else frame.to_local(goal)
-    openings = list(opening) if isinstance(opening, (list, tuple)) else [opening]
-    walls = [wall_data(o, r, L, bounds, aim_margin) for o in openings]
-    for wall in walls:  # a wall close to the goal: the fade-out must be over at the goal, or the drone stops off it
-        wall["leave"] = leave if goal is None else float(np.clip(goal[0] - wall["exit_x"], 0.5, leave))
-        if np.isfinite(lateral) and goal is not None and (
-                goal[0] < wall["exit_x"] or side_distance(goal[1], wall, lateral) > 0):
-            wall["leave"] = leave  # the route turns after the wall: the goal is not right behind it
-    arena_lo, arena_hi = np.asarray(bounds[0], float), np.asarray(bounds[1], float)
-    
+    if isinstance(frame, (list, tuple)):
+        if len(opening) != len(frame):
+            raise ValueError("Give one entry of `opening` per frame.")
+        if len(frame) > 1 and np.isinf(lateral):
+            raise ValueError("Several frames need a finite `lateral`: without it no obstacle is ever released.")
+        groups = list(zip(frame, opening))
+    else:
+        groups = [(ObstacleFrame() if frame is None else frame, opening)]
+    # what the MPC still has to pass, each obstacle in its own frame: deleted once passed
+    obstacles = [obstacle_data(f, o, r, L, bounds, aim_margin, leave, lateral, goal) for f, o in groups]
+    nothing = obstacle_data(ObstacleFrame(), [], r, L, bounds, aim_margin, leave, lateral, goal)
+    ctrl.corridor_current = nothing  # the obstacle that acts now (nothing: only the arena limits)
+
+    # frame of the current obstacle -> box_constraint()
+    ctrl.corridor_R = cp.Parameter((3, 3))
+    ctrl.corridor_offset = cp.Parameter(3)
     # empty slots for box corners -> box_constraint()
     ctrl.corridor_lo = cp.Parameter((3, ctrl.horizon + 1))
     ctrl.corridor_hi = cp.Parameter((3, ctrl.horizon + 1))
@@ -214,12 +255,14 @@ def apply(
 
     # created inside apply
     def update(ctrl):
+        current = ctrl.corridor_current = choose_obstacle(
+            obstacles, ctrl.corridor_current, ctrl.x0.value[0:3], detect, lateral) or nothing
+        frame, walls, arena_lo, arena_hi = (current[k] for k in ("frame", "walls", "arena_lo", "arena_hi"))
+        ctrl.corridor_R.value, ctrl.corridor_offset.value = frame.R, frame.R @ frame.origin
         # drone current pos, in the frame of the walls
         p0 = frame.to_local(ctrl.x0.value[0:3])
         lo, hi = arena_lo.copy(), arena_hi.copy()
         for wall in walls:
-            # check if drone is within detectable range (False: wall not visible yet, or passed)
-            update_seen(wall, p0, detect, lateral)
             # if detectable find current box
             # if not 0
             wall["box"] = current_box(wall["boxes"], p0, wall["box"]) if wall["seen"] else 0
@@ -231,8 +274,8 @@ def apply(
         ctrl.corridor_lo.value = np.tile(lo[:, None], (1, ctrl.horizon + 1))
         ctrl.corridor_hi.value = np.tile(hi[:, None], (1, ctrl.horizon + 1))
         # remember box
-        ctrl.corridor_wall = next((j for j, wall in enumerate(walls) if wall["box"] != 2), len(walls) - 1)
-        ctrl.corridor_box = walls[ctrl.corridor_wall]["box"]
+        ctrl.corridor_wall = next((j for j, wall in enumerate(walls) if wall["box"] != 2), max(len(walls) - 1, 0))
+        ctrl.corridor_box = walls[ctrl.corridor_wall]["box"] if walls else 0
         # is reference_tracking.py in use, and has it already filled its reference?
         # IT runs first, so yes
         if getattr(ctrl, "ref_pos", None) is not None and ctrl.ref_pos.value is not None:
