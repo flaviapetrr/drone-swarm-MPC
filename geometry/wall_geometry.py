@@ -55,6 +55,38 @@ def x_range_of_boxes(boxes):
     return float(min(lo[0] for lo in lows)), float(max(hi[0] for hi in highs))
 
 
+class ObstacleFrame:
+    """Frame of an obstacle: origin (x, y) on the floor, rotated by yaw [rad] about z.
+
+    Coordinates (u, v, z): u along the corridor (direction of flight), v to its left, z up.
+    p_local = R (p_world - origin). R and origin are constants, so a linear constraint on
+    p_local is also linear in p_world.
+    """
+
+    def __init__(self, x=0.0, y=0.0, yaw=0.0):
+        c, s = np.cos(yaw), np.sin(yaw)
+        self.origin = np.array([x, y, 0.0])
+        self.R = np.array([[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]])
+
+    def to_local(self, points):
+        """World -> obstacle frame. points: (3,) or (P, 3)."""
+        return (np.asarray(points, dtype=float) - self.origin) @ self.R.T
+
+    def to_world(self, points):
+        """Obstacle frame -> world. points: (3,) or (P, 3)."""
+        return np.asarray(points, dtype=float) @ self.R + self.origin
+
+    def local_bounds(self, bounds):
+        """Smallest (2, 3) box of this frame that contains the world box `bounds`.
+
+        For a rotated frame it is larger than the arena, so it does not replace the arena
+        limits: those stay a separate constraint (rules/reference_tracking.py).
+        """
+        (x0, y0, z0), (x1, y1, z1) = bounds
+        corners = self.to_local([(x, y, z) for x in (x0, x1) for y in (y0, y1) for z in (z0, z1)])
+        return np.array([corners.min(axis=0), corners.max(axis=0)])
+
+
 def window_opening(window):
     """WallOpening of a WindowWall (world_generation/obstacles.py), in the frame of the obstacle.
 

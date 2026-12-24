@@ -3,7 +3,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import cvxpy as cp
 
-from geometry.wall_geometry import corridor_boxes, in_box
+from geometry.wall_geometry import ObstacleFrame, corridor_boxes, in_box
 from rules.hooks import before_each_solve
 
 if TYPE_CHECKING:
@@ -59,16 +59,26 @@ if TYPE_CHECKING:
 # smoothly from one hole to the next.
 
 
+# ROTATED WALLS (`frame`, an ObstacleFrame): the openings are given in the frame of the obstacle
+# (u along the corridor, v to the left, z), where the wall is perpendicular to u. The boxes are
+# limits on p_local = R (p - origin), so they turn with the wall and the MPC stays a QP. Every "x"
+# below then means u and every "y" means v: the drone position and the reference are moved to this
+# frame at the start of update() and the reference is moved back to the world at its end.
+# All the walls of one call share the same frame. Without `frame` it is the world frame.
+
+
 # EVERY FUNCTION MUST HAVE ctrl and step as arguments
-# lo − s_k  ≤  p_k  ≤  hi + s_k     s_k ≥ 0
-# p_k = predicted position
+# lo − s_k  ≤  R (p_k − origin)  ≤  hi + s_k     s_k ≥ 0
+# p_k = predicted position, R and origin = frame of the wall
 # lo and hi = corners of the current box
 # s_k = slack
 def box_constraint(ctrl: "ControllerTemplate", step: int):
     s = ctrl.slack("corridor", step)[0]  # one number: how far the limits are broken
+    frame = ctrl.corridor_frame
+    p_local = frame.R @ (ctrl.pos(step) - frame.origin)
     return [
-        ctrl.pos(step) >= ctrl.corridor_lo[:, step] - s,
-        ctrl.pos(step) <= ctrl.corridor_hi[:, step] + s,
+        p_local >= ctrl.corridor_lo[:, step] - s,
+        p_local <= ctrl.corridor_hi[:, step] + s,
     ] # 3 inequalities: x, y, z
 
 # cost: + 100 · s_k - soft contraint
@@ -145,8 +155,14 @@ def apply(
     aim_margin: float = 0.5,    # [m] aim at least this far from the edges of the opening (at most to its middle)
     detect: float = np.inf,     # [m] the wall is only known to the MPC once its front is this close (inf: always)
     goal=None,                  # final point of the global reference: the fade-out ends there at the latest
+    frame=None,                 # ObstacleFrame the openings are given in (None: world frame)
 ) -> None:
-    """opening: WallOpening or list of them; r: inflation [m]; L: overlap length [m]; bounds: (2, 3) arena."""
+    """opening: WallOpening or list of them; r: inflation [m]; L: overlap length [m]; bounds: (2, 3) arena.
+    bounds and goal are always in the world frame, the openings in `frame`."""
+    frame = ObstacleFrame() if frame is None else frame
+    ctrl.corridor_frame = frame
+    bounds = frame.local_bounds(bounds)
+    goal = None if goal is None else frame.to_local(goal)
     openings = list(opening) if isinstance(opening, (list, tuple)) else [opening]
     walls = [wall_data(o, r, L, bounds, aim_margin) for o in openings]
     for wall in walls:  # a wall close to the goal: the fade-out must be over at the goal, or the drone stops off it
@@ -161,8 +177,8 @@ def apply(
 
     # created inside apply
     def update(ctrl):
-        # drone current pos
-        p0 = ctrl.x0.value[0:3]
+        # drone current pos, in the frame of the walls
+        p0 = frame.to_local(ctrl.x0.value[0:3])
         lo, hi = arena_lo.copy(), arena_hi.copy()
         for wall in walls:
             # check if drone is within detectable range
@@ -188,7 +204,7 @@ def apply(
             # point is moved toward the opening according to ITS OWN x, so the MPC sees the
             # whole detour ahead (shift, opening, return) instead of one moving point.
             # copy reference into P
-            P = np.array(ctrl.ref_pos.value, dtype=float)
+            P = frame.to_local(ctrl.ref_pos.value.T).T
             # loop over horizon
             for k in range(P.shape[1]):
                 if guidance:
@@ -196,12 +212,13 @@ def apply(
                                if wall["seen"] else 0.0 for wall in walls]
                     P[1:, k] = pull(P[1:, k], weights, walls)
                 P[:, k] = np.clip(P[:, k], lo, hi)  # never ask for a point outside the box
+            P = frame.to_world(P.T).T
             ctrl.ref_pos.value = P
             ctrl.xtarget.value = P[:, 0]
             return
         # only runs with --cost point
         # ORIGINAL: one target point for the whole horizon (rules/basic_target.py)
-        target = np.array(ctrl.xtarget.value, dtype=float)
+        target = frame.to_local(ctrl.xtarget.value)
         if guidance:
             weights = []
             for wall in walls:
@@ -218,7 +235,7 @@ def apply(
             target[1:] = pull(target[1:], weights, walls)
         # A target outside the box can only be reached by breaking the limits: the drone
         # would push against them. Aim at the closest point of the box instead.
-        ctrl.xtarget.value = np.clip(target, lo, hi)
+        ctrl.xtarget.value = frame.to_world(np.clip(target, lo, hi))
     
     # run update thru the hook 
     before_each_solve(ctrl, update)
