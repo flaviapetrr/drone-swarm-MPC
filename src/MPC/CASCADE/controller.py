@@ -172,7 +172,7 @@ class CascadeController(BaseControl, ControllerTemplate):
         self._x_pred = np.array(self.x.value, copy=True)
 
     def _add_core_constraints(self):
-        apply_core_rules(self)
+        apply_core_rules(self, motion_limits=(self.v_max, self.a_max))
 
     def _unpack_state(self, state):
         # BaseAviary state: pos[0:3], quaternion[3:7], rpy[7:10],
