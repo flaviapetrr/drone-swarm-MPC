@@ -59,15 +59,16 @@ class TurningReference:
         return (self.pos(t + 0.05) - self.pos(t)) / 0.05
 
 
-def fly(traj, opening=None, bounds=BOUNDS, **kwargs):
-    """Closed loop where the drone is exactly at the planned next state. Returns positions (P, 3)."""
+def fly(traj, opening=None, bounds=BOUNDS, wait=None, extra=3.0, **kwargs):
+    """Closed loop where the drone is exactly at the planned next state. Returns positions (P, 3).
+    extra: [s] flight time after the nominal end of the reference."""
     mpc = CascadeController(DroneModel.CF2X, horizon=30, dt=0.1)
-    reference_tracking.apply(mpc, traj, bounds)
+    reference_tracking.apply(mpc, traj, bounds, wait=wait)
     if opening is not None:
         corridor.apply(mpc, opening, R, 0.8, bounds, aim_margin=R + 0.1, detect=4.0,
                        goal=traj.pos(traj.T), **kwargs)
     state, path = np.concatenate([traj.pos(0), traj.vel(0)]), []
-    for i in range(int((traj.T + 3.0) / mpc.dt)):
+    for i in range(int((traj.T + extra) / mpc.dt)):
         path.append(state[:3])
         mpc.ref_time = i * mpc.dt
         mpc.x0.value = state
@@ -171,3 +172,34 @@ def test_several_frames_need_lateral():
     o = window_opening(make_window(0.0))
     with pytest.raises(ValueError, match="lateral"):
         corridor.apply(mpc, [o, o], R, 0.8, BOUNDS, frame=[ObstacleFrame(), ObstacleFrame(yaw=1.0)])
+
+
+def distance_to_corners(path, corners):
+    """Horizontal distance of every path point from the polyline through `corners` (world x, y)."""
+    distances = []
+    for a, b in zip(corners[:-1], corners[1:]):
+        s = np.clip((path[:, :2] - a) @ (b - a) / ((b - a) @ (b - a)), 0.0, 1.0)
+        distances.append(np.linalg.norm(path[:, :2] - (a + s[:, None] * (b - a)), axis=1))
+    return np.min(distances, axis=0)
+
+
+def test_waiting_reference_does_not_cut_the_corner_after_an_obstacle():
+    """Vertical S, then a bend 4 m after it: the time lost at the bars must not become a shortcut."""
+    bars = VerticalS(x=0.0, y=0.0, yaw=0.0, left=1.3, right=1.3, anchor=0.05, height=4.0, thickness=0.1,
+                     low_top=2.2, high_bottom=0.9, spacing=1.5, count=3)
+    corners = np.array([(-7.0, 0.0), (5.0, 0.0), (5.0, 12.0)])
+    traj = TurningReference(ObstacleFrame(), corners)
+    settings = dict(bounds=np.array([(-30.0, -30.0, 0.0), (30.0, 30.0, 4.0)]), extra=12.0,
+                    frame=ObstacleFrame(), leave=2.0, lateral=1.5)
+    openings = vertical_s_openings(bars)
+    chasing = fly(traj, openings, **settings)
+    waiting = fly(traj, openings, wait=(0.3, 0.8), **settings)
+    assert clearance(waiting, bars) >= R - 0.01
+    assert np.linalg.norm(waiting[-1] - traj.pos(traj.T)) < 0.1
+    assert distance_to_corners(chasing, corners).max() > 1.0   # without waiting: a big shortcut
+    assert distance_to_corners(waiting, corners).max() < 0.5
+
+
+def test_waiting_changes_nothing_when_the_drone_keeps_up():
+    traj = StraightReference(ObstacleFrame())
+    assert np.allclose(fly(traj), fly(traj, wait=(0.3, 0.8)), atol=1e-6)

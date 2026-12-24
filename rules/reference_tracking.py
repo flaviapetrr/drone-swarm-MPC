@@ -23,6 +23,14 @@ if TYPE_CHECKING:
 # Other rules can reshape ctrl.ref_pos before the solve (rules/corridor.py moves it toward the
 # opening of a wall). The script must set ctrl.ref_time = t before every computeControlFromState.
 #
+# WAITING (`wait`): an obstacle that is not in the global plan costs time. If the reference goes on
+# without the drone, the drone then chases a point that is already past the next bends and cuts them,
+# through walls the MPC does not know. With wait = (slow, stop) the reference has its own clock,
+# ctrl.ref_clock: it runs at normal speed while the drone is less than `slow` metres behind the
+# reference point, slows down linearly and stands still from `stop` metres on. "Behind" is measured
+# along the direction of the reference, so a detour to the side or up does not stop it.
+# The path is the same, only its timing changes: the flight ends later than traj.T.
+#
 # Position bounds come from the world arena, as in rules/world_target.py.
 
 # pos and speed costs
@@ -41,6 +49,17 @@ def bounds_constraint(lo, hi):
     return rule
 
 
+def clock_rate(traj, clock, position, wait):
+    """Speed of the reference clock, 0 (stands still) to 1 (normal), for the drone at `position`."""
+    velocity = traj.vel(clock)
+    speed = np.linalg.norm(velocity)
+    if speed < 0.05:  # [m/s] the reference itself stands still: no direction to be behind along
+        return 1.0
+    behind = (traj.pos(clock) - position) @ velocity / speed
+    slow, stop = wait
+    return float(np.clip((stop - behind) / (stop - slow), 0.0, 1.0))
+
+
 def apply(
     ctrl: "ControllerTemplate",
     traj,                       # the global trajectory: traj.pos(t), traj.vel(t) (planning/trajectory.py)
@@ -48,17 +67,28 @@ def apply(
     w_pos: float = 10.0,        # same weights as basic_target.py
     w_vel: float = 1.0,
     w_u: float = 0.1,
+    wait: tuple[float, float] | None = None,   # [m] (slow, stop): the reference waits for the drone (see WAITING)
 ) -> None:
+    if wait is not None and not 0.0 <= wait[0] < wait[1]:
+        raise ValueError("wait must be (slow, stop) with 0 <= slow < stop.")
     N = ctrl.horizon
     lo, hi = np.asarray(bounds[0], dtype=float), np.asarray(bounds[1], dtype=float)
     # empty slots for target pos and speed
     ctrl.ref_pos = cp.Parameter((3, N + 1))
     ctrl.ref_vel = cp.Parameter((3, N + 1))
-    ctrl.ref_time = 0.0
+    ctrl.ref_time = 0.0   # real time, set by the script
+    ctrl.ref_clock = 0.0  # time at which the trajectory is read (= ref_time without `wait`)
+    last_time = 0.0       # ref_time at the previous solve
     steps = np.arange(N + 1)
 
     def update(ctrl):
-        times = ctrl.ref_time + ctrl.dt * steps
+        nonlocal last_time
+        if wait is None:
+            ctrl.ref_clock = ctrl.ref_time
+        else:
+            ctrl.ref_clock += (ctrl.ref_time - last_time) * clock_rate(traj, ctrl.ref_clock, ctrl.x0.value[0:3], wait)
+            last_time = ctrl.ref_time
+        times = ctrl.ref_clock + ctrl.dt * steps
         # where traj will be at each timestep
         p_ref = np.array([traj.pos(t) for t in times]).T  # (3, N+1)
         # same for speed

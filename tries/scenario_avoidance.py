@@ -10,7 +10,7 @@ Run from the repo root:
     python tries/scenario_avoidance.py [--seed 0] [--no-gui]
     python tries/scenario_avoidance.py --only window       # keep only the hidden windows
     python tries/scenario_avoidance.py --no-avoidance      # comparison: the drone hits the obstacles
-The flight is saved in results/scenario_seed<seed>[_<only>][_no_avoidance].npz.
+The flight is saved in results/scenario_seed<seed>[_<only>][_no_avoidance][_no_wait].npz.
 """
 
 import argparse
@@ -41,6 +41,8 @@ DRONE = DroneModel.CF2X
 FREQ = 240                    # [Hz] physics and control
 HORIZON, MPC_DT = 30, 0.1     # MPC steps, [s]
 END_MARGIN_SEC = 5.0          # [s] keep flying after the end of the reference
+MAX_TIME_FACTOR = 2.0         # give up after this many times the nominal duration of the reference
+WAIT = (0.3, 0.8)             # [m] the reference slows down / stops when the drone is this far behind
 
 R = cfg.R_DRONE + cfg.DELTA   # [m] distance the drone centre must keep from the walls
 AVOIDANCE = dict(             # settings of rules/corridor.py
@@ -57,23 +59,13 @@ CAM_DISTANCE, CAM_PITCH = 2.5, -45.0   # [m], [deg] camera behind the drone
 RESULTS_DIR = os.path.join(os.path.dirname(__file__), "..", "results")
 
 
-def time_lag(traj, t, path):
-    """How late the drone is [s]: t minus the time of the closest reference point (last 5 s or next 2 s)."""
-    lag = np.zeros(len(t))
-    offsets = np.arange(-2.0, 5.0, 0.05)
-    for i, (ti, pos) in enumerate(zip(t, path)):
-        times = np.clip(ti - offsets, 0.0, traj.T)
-        ref = np.array([traj.pos(x) for x in times])
-        lag[i] = min(ti, traj.T) - times[np.argmin(np.linalg.norm(ref - pos, axis=1))]
-    return lag
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--only", choices=OPENINGS, default=None, help="keep only this kind of obstacle")
     parser.add_argument("--no-avoidance", action="store_true", help="do not add the corridor rule")
+    parser.add_argument("--no-wait", action="store_true", help="the reference does not wait for the drone")
     parser.add_argument("--no-gui", action="store_true")
     args = parser.parse_args()
 
@@ -90,14 +82,15 @@ if __name__ == "__main__":
                    physics=Physics.PYB, pyb_freq=FREQ, ctrl_freq=FREQ,
                    gui=not args.no_gui, obstacles=False, user_debug_gui=False)
     mpc = CascadeController(DRONE, horizon=HORIZON, dt=MPC_DT)
-    reference_tracking.apply(mpc, traj, world.bounds)   # first: corridor moves its reference
+    # first: corridor moves its reference
+    reference_tracking.apply(mpc, traj, world.bounds, wait=None if args.no_wait else WAIT)
     if not args.no_avoidance:
         obstacles = [h.obstacle for h in hidden]
         corridor.apply(mpc, [OPENINGS[h.kind](h.obstacle) for h in hidden], R, bounds=world.bounds,
                        goal=traj.pos(traj.T), frame=[ObstacleFrame(o.x, o.y, o.yaw) for o in obstacles],
                        **AVOIDANCE)
 
-    t_log, path, slack, solve_ms, contacts, stopped = [], [], [], [], 0, None
+    t_log, clock, path, slack, solve_ms, contacts, stopped = [], [], [], [], [], 0, None
     try:
         obs, _ = env.reset()
         spawn_world(world, env.CLIENT, draw=env.GUI, hidden=hidden)   # reset() wipes the simulation
@@ -108,9 +101,11 @@ if __name__ == "__main__":
                                          cameraPitch=CAM_PITCH, cameraTargetPosition=obs[0][0:3],
                                          physicsClientId=env.CLIENT)
         action, pred_ids, start = np.zeros((1, 4)), [], time.time()
-        for i in range(int((traj.T + END_MARGIN_SEC) * FREQ)):
+        for i in range(int(MAX_TIME_FACTOR * traj.T * FREQ)):
             t = i * env.CTRL_TIMESTEP
             mpc.ref_time = t   # used by rules/reference_tracking.py
+            if mpc.ref_clock > traj.T + END_MARGIN_SEC:
+                break
             call_start = time.perf_counter()
             try:
                 action[0, :], _, _ = mpc.computeControlFromState(env.CTRL_TIMESTEP, obs[0], i,
@@ -125,23 +120,23 @@ if __name__ == "__main__":
             rule_slack = mpc._slacks.get("corridor")
             slack.append(0.0 if rule_slack is None else float(np.max(rule_slack.value[:, 1:])))
             t_log.append(t)
+            clock.append(mpc.ref_clock)
             path.append(obs[0][0:3].copy())
 
             obs, _, _, _, _ = env.step(action)
             contacts += obstacle_contacts(env) > 0
             if env.GUI:
-                camera.update(t, obs[0][0:3])
+                camera.update(mpc.ref_clock, obs[0][0:3])
                 sync(i, start, env.CTRL_TIMESTEP)
     finally:
         env.close()
 
     # ---- results ----
-    t_log, path = np.array(t_log), np.array(path)
-    ref = np.array([traj.pos(t) for t in t_log])
+    t_log, clock, path = np.array(t_log), np.array(clock), np.array(path)
+    ref = np.array([traj.pos(t) for t in clock])
     error = np.linalg.norm(path - ref, axis=1)
     known = world.obstacle_set().distance_lb(path)
     walls = np.array([ObstacleSet(h.obstacle.convex_parts()).distance_lb(path) for h in hidden])
-    lag = time_lag(traj, t_log[::24], path[::24])
     if stopped:
         print(f"MPC STOPPED at {stopped}")
     print(f"distance to goal at the end: {np.linalg.norm(path[-1] - traj.pos(traj.T)):.2f} m")
@@ -149,15 +144,15 @@ if __name__ == "__main__":
     print(f"smallest distance (needed {R:.3f} m): known walls {known.min():.3f} m "
           f"at t = {t_log[known.argmin()]:.1f} s")
     for h, d in zip(hidden, walls):
-        print(f"    {h.kind} on leg {h.leg} (reference there at {h.t_in:.1f}-{h.t_out:.1f} s): "
+        print(f"    {h.kind} on leg {h.leg} (trajectory time {h.t_in:.1f}-{h.t_out:.1f} s): "
               f"{d.min():.3f} m at t = {t_log[d.argmin()]:.1f} s")
     print(f"distance from the reference: mean {error.mean():.3f} m, max {error.max():.3f} m "
           f"at t = {t_log[error.argmax()]:.1f} s")
-    print(f"largest delay on the reference: {lag.max():.2f} s at t = {t_log[::24][lag.argmax()]:.1f} s")
+    print(f"flight time {t_log[-1]:.1f} s, of which the reference waited {t_log[-1] - clock[-1]:.1f} s")
     print(f"largest slack: {max(slack):.4f} m; MPC call: mean {np.mean(solve_ms):.1f} ms, "
           f"max after the first {max(solve_ms[1:]):.1f} ms")
     os.makedirs(RESULTS_DIR, exist_ok=True)
     name = (f"scenario_seed{args.seed}" + (f"_{args.only}" if args.only else "")
-            + ("_no_avoidance" if args.no_avoidance else ""))
-    np.savez(os.path.join(RESULTS_DIR, name + ".npz"), t=t_log, pos=path, ref=ref,
+            + ("_no_avoidance" if args.no_avoidance else "") + ("_no_wait" if args.no_wait else ""))
+    np.savez(os.path.join(RESULTS_DIR, name + ".npz"), t=t_log, clock=clock, pos=path, ref=ref,
              known=known, hidden=walls, slack=slack)
