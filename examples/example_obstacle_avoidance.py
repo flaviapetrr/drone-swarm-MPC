@@ -26,7 +26,7 @@ from src.DRONE.drone_model import OurModel
 from src.MPC.CASCADE.controller import CascadeController
 from world_generation import world_config as cfg
 from world_generation.obstacle_spawning import spawn_obstacle
-from world_generation.scenes import WINDOW_HOLE_DY, WINDOW_HOLE_SIZE, WINDOW_HOLE_Z, corridor_window
+from world_generation.scenes import WINDOW_HOLE_DY, WINDOW_HOLE_Z, corridor_window
 
 # setup
 FREQ = 240                  # [Hz] physics and control
@@ -39,7 +39,7 @@ traj, _ = fit_trajectory(world, world.via_points())  # global ref
 # wall as a WallOpening: faces from the wall pieces, hole from the scene constants
 x_front, x_back = x_range_of_boxes(hidden)
 y_hole = world.via_points()[:, 1].mean() + WINDOW_HOLE_DY  # hole centre = corridor axis + offset
-w, h = WINDOW_HOLE_SIZE
+w, h = cfg.WINDOW_HOLE_SIZE
 opening = WallOpening(x_front, x_back,
                       y_lo=y_hole - w / 2, y_hi=y_hole + w / 2,
                       z_lo=WINDOW_HOLE_Z - h / 2, z_hi=WINDOW_HOLE_Z + h / 2)

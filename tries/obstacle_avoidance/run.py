@@ -36,14 +36,16 @@ import config as C
 from geometry.wall_geometry import WallOpening, x_range_of_boxes
 from planning.trajectory import fit_trajectory
 from rules import bigm, corridor, reference_tracking, regions_miqp
-from rules.world_target import apply as apply_world_target
+from rules.basic_target import apply as apply_basic_target
 from src.DRONE.drone_model import OurModel
 from src.MPC.CASCADE.controller import CascadeController
 from src.MPC.FULL.controller import FullMPCController
 from world_generation import scenes
 from world_generation.geometry import ConvexPart, ObstacleSet
 from world_generation.obstacle_spawning import spawn_obstacle
-from world_generation.scenes import WINDOW_HOLE_SIZE, corridor_window
+from world_generation.obstacles import WindowWall
+from world_generation.scenes import corridor_window
+from world_generation.world_config import WINDOW_HOLE_SIZE
 
 DRONE = DroneModel.CF2X
 RESULTS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "results"))
@@ -56,15 +58,11 @@ SOLVERS = {"gurobi": lambda limit: (cp.GUROBI, {"TimeLimit": limit}),
 
 # ---- scene ------------------------------------------------------------------------------------
 def build_walls(first, n, spacing, hole_dy, hole_z):
-    """n walls like `first` (the 4 boxes of corridor_window's wall), `spacing` metres apart along x,
+    """n walls like `first` (the WindowWall of corridor_window), `spacing` metres apart along x,
     centred on the first one. Wall k has its hole at (-1)^k * hole_dy: the drone must cross sides."""
-    if n == 1:
-        return [first]
-    lows, highs = zip(*(b.aabb() for b in first))
-    lo, hi = np.min(lows, axis=0), np.max(highs, axis=0)
-    x_mid, y_axis = (lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2
-    return [scenes.window_wall(x_mid + spacing * (k - (n - 1) / 2), y_axis, (hi[1] - lo[1]) / 2, hi[2],
-                               hi[0] - lo[0], WINDOW_HOLE_SIZE, hole_dy * (-1) ** k, hole_z)
+    params = {name: getattr(first, name) for name in WindowWall.PARAMS}
+    return [WindowWall(**{**params, "x": first.x + spacing * (k - (n - 1) / 2),
+                          "hole_offset": hole_dy * (-1) ** k, "hole_z": hole_z})
             for k in range(n)]
 
 
@@ -120,11 +118,11 @@ if __name__ == "__main__":
 
     # scene: the known map, the hidden walls and the global reference (which ignores the walls)
     scenes.WINDOW_HOLE_DY, scenes.WINDOW_HOLE_Z = C.HOLE_DY, C.HOLE_Z   # read by corridor_window()
-    world, first_wall = corridor_window()
-    walls = build_walls(first_wall, args.walls, C.SPACING, C.HOLE_DY, C.HOLE_Z)
+    world, (first_wall,) = corridor_window()
+    walls = [wall.boxes() for wall in build_walls(first_wall, args.walls, C.SPACING, C.HOLE_DY, C.HOLE_Z)]
     slot = args.scene == "slot"
     if slot:
-        walls = [wall[:2] for wall in walls]   # window_wall returns [left, right, below, above]: keep the full-height sides
+        walls = [wall[:2] for wall in walls]   # boxes() returns [left, right, below, above]: keep the full-height sides
     hidden = [box for wall in walls for box in wall]   # all wall pieces
     openings = [wall_opening(world, wall, C.HOLE_DY * (-1) ** k, C.HOLE_Z, slot) for k, wall in enumerate(walls)]
     hidden_set = ObstacleSet([part for o in hidden for part in o.convex_parts()])
@@ -162,7 +160,7 @@ if __name__ == "__main__":
         if C.COST == "reference":
             reference_tracking.apply(mpc, traj, world.bounds)   # + position bounds of the arena
         else:
-            apply_world_target(mpc, world)                      # one target point + arena bounds
+            apply_basic_target(mpc, *world.bounds)              # one target point + arena bounds
         add_method(mpc, args.method, s, openings, hidden, world, traj)
         if env.GUI:
             centre = np.mean([o.aabb()[0] + o.aabb()[1] for o in hidden], axis=0) / 2
