@@ -242,6 +242,11 @@ def apply(
             # copy reference into P
             P = frame.to_local(ctrl.ref_pos.value.T).T
             # loop over horizon
+            # The reference does not wait for the drone: its points can already be behind a wall the
+            # drone has not passed. Bring them back in front of that wall first, so they aim at ITS
+            # opening. Otherwise they aim at the next walls, and with close walls (vertical S: one
+            # opening up, the next one down) the drone stays stuck in front of the first one.
+            P[0] = np.clip(P[0], lo[0], hi[0])
             for k in range(P.shape[1]):
                 if guidance:
                     weights = [guidance_weight(P[0, k], wall["entry_x"], wall["exit_x"], approach, wall["leave"],

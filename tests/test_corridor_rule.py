@@ -7,12 +7,13 @@ import numpy as np
 import pytest
 from gym_pybullet_drones.utils.enums import DroneModel
 
-from geometry.wall_geometry import ObstacleFrame, WallOpening, window_opening
+from geometry.wall_geometry import (ObstacleFrame, WallOpening, vertical_s_openings,
+                                    window_opening)
 from rules import corridor, reference_tracking
 from src.MPC.CASCADE.controller import CascadeController
 from world_generation import world_config as cfg
 from world_generation.geometry import ObstacleSet
-from world_generation.obstacles import WindowWall
+from world_generation.obstacles import VerticalS, WindowWall
 
 R = cfg.R_DRONE + cfg.DELTA
 BOUNDS = np.array([(-20.0, -20.0, 0.0), (20.0, 20.0, 4.0)])
@@ -21,13 +22,13 @@ X, Y = 2.0, -3.0                # anchor of the wall
 
 
 class StraightReference:
-    """Constant speed along the corridor axis at z = 1, then still at the end."""
+    """Constant speed along the corridor axis at altitude z, then still at the end."""
 
-    def __init__(self, frame):
-        self.frame, self.T = frame, 2 * HALF_LENGTH / SPEED
+    def __init__(self, frame, z=1.0):
+        self.frame, self.z, self.T = frame, z, 2 * HALF_LENGTH / SPEED
 
     def pos(self, t):
-        return self.frame.to_world([min(SPEED * t, 2 * HALF_LENGTH) - HALF_LENGTH, 0.0, 1.0])
+        return self.frame.to_world([min(SPEED * t, 2 * HALF_LENGTH) - HALF_LENGTH, 0.0, self.z])
 
     def vel(self, t):
         return self.frame.R.T @ np.array([SPEED if t < self.T else 0.0, 0.0, 0.0])
@@ -133,3 +134,17 @@ def test_without_lateral_the_drone_stays_behind_the_wall_plane():
     bounds = np.array([(-30.0, -30.0, 0.0), (30.0, 30.0, 4.0)])
     path = fly(traj, window_opening(window), bounds, frame=frame, leave=2.0)
     assert np.linalg.norm(path[-1] - traj.pos(traj.T)) > 1.0
+
+
+@pytest.mark.parametrize("yaw_deg", [0, 82])
+@pytest.mark.parametrize("count, spacing", [(3, 1.5), (2, 1.2)])
+def test_flies_through_a_vertical_s(count, spacing, yaw_deg):
+    """The reference (z = 1.9, blocked by every bar) does not wait: while the drone climbs over the
+    first bar, the reference is already at the next ones. The drone must not get stuck in front."""
+    bars = VerticalS(x=X, y=Y, yaw=np.radians(yaw_deg), left=1.3, right=1.3, anchor=0.05, height=4.0,
+                     thickness=0.1, low_top=2.2, high_bottom=1.6, spacing=spacing, count=count)
+    frame = ObstacleFrame(bars.x, bars.y, bars.yaw)
+    traj = StraightReference(frame, z=1.9)
+    path = fly(traj, vertical_s_openings(bars), frame=frame, leave=2.0, lateral=1.5)
+    assert clearance(path, bars) >= R - 0.01
+    assert np.linalg.norm(path[-1] - traj.pos(traj.T)) < 0.1
