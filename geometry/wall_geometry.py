@@ -55,6 +55,21 @@ def x_range_of_boxes(boxes):
     return float(min(lo[0] for lo in lows)), float(max(hi[0] for hi in highs))
 
 
+def window_opening(window):
+    """WallOpening of a WindowWall (world_generation/obstacles.py), in the frame of the obstacle.
+
+    The frame has its origin at (window.x, window.y) on the floor and is rotated by window.yaw:
+    u = along the corridor (direction of flight), v = across it (+v = left), z = up. In this
+    frame the wall is always perpendicular to u, whatever its yaw in the world, so in the
+    result x_front, x_back are u values and y_lo, y_hi are v values.
+    """
+    half_u = window.thickness / 2
+    half_v, half_z = window.hole_width / 2, window.hole_height / 2
+    return WallOpening(x_front=-half_u, x_back=half_u,
+                       y_lo=window.hole_offset - half_v, y_hi=window.hole_offset + half_v,
+                       z_lo=window.hole_z - half_z, z_hi=window.hole_z + half_z)
+
+
 def corridor_boxes(opening, r, L, bounds):
     """The three boxes [BEFORE, THROUGH, AFTER] for drone centre positions.
 
