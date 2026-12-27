@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -247,7 +248,7 @@ def apply(
                                 #     them: one per obstacle (see SEVERAL OBSTACLES above)
     lateral: float = np.inf,    # [m] a wall only acts within this distance of its hole centre along y, and is
                                 #     switched off after the passage (inf: it acts until the end)
-) -> None:
+) -> Callable:
     """opening: WallOpening or list of them; r: inflation [m]; L: overlap length [m]; bounds: (2, 3) arena.
     bounds and goal are always in the world frame, the openings in `frame`."""
     if isinstance(frame, (list, tuple)):
@@ -273,13 +274,16 @@ def apply(
     ctrl.corridor_wall = 0  # several walls: the wall that box belongs to (first wall not passed yet)
 
     # created inside apply
-    def update(ctrl):
+    def update(ctrl, shared_position=None, shared_path=None):
+        if shared_position is None:
+            shared_position = getattr(ctrl, "corridor_shared_position", None)
+        p_world = ctrl.x0.value[0:3] if shared_position is None else np.asarray(shared_position)
         current = ctrl.corridor_current = choose_obstacle(
-            obstacles, ctrl.corridor_current, ctrl.x0.value[0:3], detect, lateral) or nothing
+            obstacles, ctrl.corridor_current, p_world, detect, lateral) or nothing
         frame, walls, arena_lo, arena_hi = (current[k] for k in ("frame", "walls", "arena_lo", "arena_hi"))
         ctrl.corridor_R.value, ctrl.corridor_offset.value = frame.R, frame.R @ frame.origin
         # drone current pos, in the frame of the walls
-        p0 = frame.to_local(ctrl.x0.value[0:3])
+        p0 = frame.to_local(p_world)
         lo, hi = arena_lo.copy(), arena_hi.copy()
         for wall in walls:
             # if detectable find current box
@@ -325,6 +329,23 @@ def apply(
             ctrl.ref_pos.value = P
             ctrl.xtarget.value = P[:, 0]
             return
+        # DPC stores its shared centre path as a (3, horizon + 1) target matrix.
+        # Use the same corridor guidance on every point, not Cascade's single-vector target API.
+        path = getattr(ctrl, "corridor_shared_path", None) if shared_path is None else shared_path
+        target_path = ctrl.xtarget.value if path is None else np.asarray(path, dtype=float)
+        if target_path is not None and target_path.ndim == 2:
+            P = frame.to_local(target_path.T).T
+            hold_in_front(P, hi[0], current)
+            P[0] = np.clip(P[0], lo[0], hi[0])
+            for k in range(P.shape[1]):
+                if guidance:
+                    weights = [guidance_weight(P[0, k], wall["entry_x"], wall["exit_x"], approach,
+                                               wall["leave"], side_distance(P[1, k], wall, lateral))
+                               if wall["seen"] else 0.0 for wall in walls]
+                    P[1:, k] = pull(P[1:, k], weights, walls)
+                P[:, k] = np.clip(P[:, k], lo, hi)
+            ctrl.xtarget.value = frame.to_world(P.T).T
+            return
         # only runs with --cost point
         # ORIGINAL: one target point for the whole horizon (rules/basic_target.py)
         target = frame.to_local(ctrl.xtarget.value)
@@ -355,3 +376,4 @@ def apply(
     ctrl.add_constraint(box_constraint, steps=range(1, ctrl.horizon + 1))
     # add slack price at the same time steps
     ctrl.add_cost(lambda c, k: slack_cost(c, k, penalty), steps=range(1, ctrl.horizon + 1))
+    return update

@@ -77,9 +77,13 @@ def wall_opening(world, wall, hole_dy, hole_z, slot):
 
 
 def obstacle_contacts(env):
-    """Number of contact points between the drone and anything but the floor."""
-    contacts = p.getContactPoints(bodyA=env.DRONE_IDS[0], physicsClientId=env.CLIENT)
-    return sum(1 for c in contacts if c[2] != env.PLANE_ID)
+    """Number of non-floor contact points involving any drone."""
+    return sum(
+        1
+        for drone_id in env.DRONE_IDS
+        for contact in p.getContactPoints(bodyA=drone_id, physicsClientId=env.CLIENT)
+        if env.PLANE_ID not in contact[1:3]
+    )
 
 
 # ---- the obstacle rule of each method -----------------------------------------------------------

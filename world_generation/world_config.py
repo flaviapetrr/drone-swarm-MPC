@@ -72,14 +72,16 @@ HOOP_THICKNESS = 0.10         # kept for the future waypoint objects
 HOOP_DEPTH = 0.10
 
 # --- hidden corridor obstacles (unknown to the global planner) ---
-# TODO team: placeholders, openings sized for ONE drone (R_DRONE + DELTA = 0.215 m) for now.
+# Defaults are for ONE drone (R_DRONE + DELTA = 0.215 m); the DPC runner overrides
+# the window opening for its configured formation.
 # Frame of every hidden obstacle: u along the corridor, v across it (+v = left), z up.
-# [m] radius of the object that must fly through the hidden obstacles (one drone for now;
-#     later e.g. a shrunk formation). Every "blocks the reference" / "passage exists" check uses it.
+# [m] radius used by hidden-obstacle placement checks. Runtime DPC constraints are per drone.
 PASS_RADIUS = R_DRONE + DELTA
 HIDDEN_THICKNESS = 0.10       # [m] along u: window wall, baffles, bars
 HIDDEN_ANCHOR = 0.05          # [m] penetration beyond the corridor wall face (no slit at the junction)
 WINDOW_HOLE_SIZE = (1.0, 1.0) # [m] (width along v, height along z)
+SWARM_WINDOW_HOLE_SIZE = (1.8, 1.8)  # [m] clear the configured formation in both aperture axes
+SWARM_WINDOW_HOLE_DY = 0.3     # [m] keep the wider hole inside the generated corridor sides
 WINDOW_FRAME = 0.2            # [m] min wall left between the hole and the floor, ceiling and side faces
 SERPENTINE_COUNT = 3          # baffles, alternating left / right
 SERPENTINE_GAP = 1.0          # [m] free gap left by each baffle at the opposite wall

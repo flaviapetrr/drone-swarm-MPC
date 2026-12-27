@@ -109,7 +109,7 @@ def make_scene(name):
                  name=name)
 
 
-def corridor_window():
+def corridor_window(swarm=False):
     """Straight corridor with a hidden wall that has an off-axis hole (test scene for the MPC).
 
     Returns (world, hidden):
@@ -130,11 +130,11 @@ def corridor_window():
     corridor walls (no slit). Everything outside the corridor is solid wall, so the overlap is
     harmless.
 
-    The hole is 1 m x 1 m against one drone of radius R_DRONE + DELTA = 0.215 m, so it is
-    passable by construction (no oracle needed here).
+    The default hole is 1 m x 1 m for one drone. `swarm=True` uses a separate 1.8 m x 1.8 m
+    swarm profile, enough for the configured formation plus per-drone clearance.
     """
     cfg.check_config()
-    p = cfg.make_params()
+    p = cfg.make_params(**({"WINDOW_HOLE_SIZE": cfg.SWARM_WINDOW_HOLE_SIZE} if swarm else {}))
     x0, x1, _, _, y_mid, height = _arena()
     x_mid = (x0 + x1) / 2
     start = np.array([x_mid - CORRIDOR_LENGTH / 2, y_mid, p["Z_START_GOAL"]])
@@ -153,12 +153,13 @@ def corridor_window():
                   drone_starts=drone_starts_from_centroid(start, p["N_DRONES"], p["R_F"],
                                                           p["DRONE_START_Z"]),
                   inflation=p["OBSTACLE_INFLATION"],
-                  name="corridor_window")
+                  name="corridor_window_swarm" if swarm else "corridor_window")
 
     face = p["HALF_W"] + p["CARVE_RES"] * np.sqrt(2) / 2
     hole_w, hole_h = p["WINDOW_HOLE_SIZE"]
     window = WindowWall(x=x_mid, y=y_mid, yaw=0.0, left=face, right=face,
                         anchor=p["HIDDEN_ANCHOR"], height=height,
                         thickness=p["HIDDEN_THICKNESS"], hole_width=hole_w, hole_height=hole_h,
-                        hole_offset=WINDOW_HOLE_DY, hole_z=WINDOW_HOLE_Z)
+                        hole_offset=cfg.SWARM_WINDOW_HOLE_DY if swarm else WINDOW_HOLE_DY,
+                        hole_z=WINDOW_HOLE_Z)
     return world, [window]
