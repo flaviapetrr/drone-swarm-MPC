@@ -126,11 +126,15 @@ class DistributedMPCDynamics(DynamicsTemplate):
 
     def predict_neighbour_positions(self, state_j, last_u_j, dynamics_j):
         """Predicted real positions of neighbour j, shape (3*H_p,)."""
-        assumed_U_j = np.tile(np.asarray(last_u_j).reshape(4), self.H_u).reshape(-1, 1)
-        return (
-            dynamics_j.C_p_stacked
-            @ (dynamics_j.P_X @ state_j.reshape(12, 1) + dynamics_j.P_U @ assumed_U_j)
-        ).reshape(-1)
+        last_u = np.asarray(last_u_j, dtype=float).reshape(4)
+        assumed_U_j = np.zeros((dynamics_j.H_u, 4))
+        assumed_U_j[0] = last_u
+        assumed_U_j = assumed_U_j.reshape(-1, 1)
+        x_pred = (
+            dynamics_j.P_X @ np.asarray(state_j, dtype=float).reshape(12, 1)
+            + dynamics_j.P_U @ assumed_U_j
+        )
+        return (dynamics_j.C_p_stacked @ x_pred).reshape(-1)
 
     def discretize(self):
         """Exact zero-order-hold discretisation of x' = A x + B (u_scale * u_tilde)."""
@@ -286,6 +290,7 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
         self.dt = float(dt)
         self.D = safety_limit
         self.E = comms_limit
+        self.velocity_tracking_weight = 0.0
 
         """
         Controller Variables/Parameters
@@ -301,9 +306,13 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
         # Target position of center of formation (world frame)
         self.xtarget = cp.Parameter((3, self.H_p + 1))
         # Target velocity of center of formation (world frame)
-        self.vtarget = cp.Parameter((3, self.H_p + 1))
+        self.vtarget = cp.Parameter(
+            (3, self.H_p + 1), value=np.zeros((3, self.H_p + 1))
+        )
         # Offset rotations for each step of the horizon, shape (3, 3 * H_p)
         self.offset_rotations = cp.Parameter((3, 3 * self.H_p))
+        # World-frame formation offset for each predicted position at k+1.
+        self.offset_reference = cp.Parameter((3, self.H_p))
 
         """
         Copy the template stuff
@@ -316,6 +325,8 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
         """
 
         self.neighbours: dict[int, DistributedDataBundle] = {}
+        self.safety_planes: dict[int, cp.Parameter] = {}
+        self._neighbour_ids: frozenset[int] | None = None
         self.neighbour_z_sum = cp.Parameter(
             (3, self.H_p), value=np.zeros((3, self.H_p))
         )
@@ -349,6 +360,8 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
             return
 
         self.neighbours.clear()
+        self.safety_planes.clear()
+        self._neighbour_ids = None
         self.neighbour_z_sum.value = np.zeros((3, self.H_p))
         self.neighbour_z_sum_scaled.value = np.zeros((3, self.H_p))
         self.consensus_scale.value = 0.0
@@ -418,6 +431,7 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
         self.problem.solve(
             solver=cp.OSQP,
             warm_start=True,
+            max_iter=20000,
         )
         if self.problem.status not in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE):
             raise RuntimeError(f"MPC solve failed: {self.problem.status}")
@@ -476,7 +490,7 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
             raise RuntimeError("Set the centre path before reading the target")
         return (
             self.xtarget.value[:, 1]
-            + self.offset_rotations.value[:, 0:3] @ self.offset
+            + self.offset_reference.value[:, 0]
         )
 
     # Named accessors for the various state stuff
@@ -496,6 +510,12 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
         assert distance_vec.shape == (3, 1)
 
         self.dynamics._d = distance_vec
+        if self.offset_rotations.value is not None:
+            rotations = self.offset_rotations.value.reshape(3, self.H_p, 3)
+            self.offset_reference.value = np.einsum(
+                "ahb,b->ah", rotations, self.offset
+            )
+            self._update_scaled_rotated_offset()
 
     @property
     def offset(self) -> np.ndarray:
@@ -524,9 +544,9 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
         applied step R_0 is anchored on the leg (chord) direction instead of
         the blended segment direction, which near a waypoint follows the
         swarm's residual velocity and would keep the target ring sweeping
-        after arrival.  Re-setting the exact same (path, waypoint) is a no-op:
-        the rotation chain is stateful, and the redundant call a step makes
-        must not advance the rate limiter a second time.
+        after arrival. Re-setting the exact same (path, waypoint, radius) is a
+        no-op: the rotation chain is stateful, and the redundant call a step
+        makes must not advance the rate limiter a second time.
         """
         centre_path = np.asarray(centre_path, dtype=float)
         if centre_path.shape != (self.H_p + 1, 3):
@@ -536,9 +556,14 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
         if waypoint is not None:
             waypoint = np.asarray(waypoint, dtype=float).reshape(3)
 
-        last_path, last_waypoint = self._last_set if self._last_set is not None else (None, None)
-        if last_path is not None and np.array_equal(centre_path, last_path) and (
-            (waypoint is None) == (last_waypoint is None)
+        last_path, last_waypoint, last_arrival_radius = (
+            self._last_set if self._last_set is not None else (None, None, None)
+        )
+        if (
+            last_path is not None
+            and np.array_equal(centre_path, last_path)
+            and arrival_radius == last_arrival_radius
+            and (waypoint is None) == (last_waypoint is None)
             and (waypoint is None or np.array_equal(waypoint, last_waypoint))
         ):
             return
@@ -591,28 +616,77 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
         self.offset_rotations.value = np.moveaxis(rotations, 2, 1).reshape(
             3, 3 * self.H_p
         )
+        self.offset_reference.value = np.einsum(
+            "ahb,b->ah", np.moveaxis(rotations, 2, 1), self.offset
+        )
         self._update_scaled_rotated_offset()
-        self._last_set = (centre_path, waypoint)
+        self._last_set = (
+            centre_path.copy(),
+            None if waypoint is None else waypoint.copy(),
+            arrival_radius,
+        )
         if self.trace is not None:
             self.trace.append(
                 (centre_path[0].copy(), desired[0].copy(), rotations[:, :, 0].copy())
             )
 
-    def update_neighbour_information(self, sliced_graph):
+    def update_neighbour_information(self, sliced_graph, own_state, own_id):
+        if own_id in sliced_graph:
+            raise ValueError("sliced_graph must not contain the controller itself")
         if self.offset_rotations.value is None:
             raise RuntimeError("Set the centre path before updating neighbours")
+
+        own_state = np.asarray(own_state, dtype=float)
+        if own_state.shape != (12,):
+            raise ValueError("own_state must have shape (12,)")
+
+        neighbour_ids = frozenset(sliced_graph)
+        if self._neighbour_ids is None:
+            self._neighbour_ids = neighbour_ids
+            self.safety_planes = {
+                neighbour_id: cp.Parameter(
+                    (4, self.H_p), value=np.zeros((4, self.H_p))
+                )
+                for neighbour_id in sliced_graph
+            }
+            self.problem = None
+        elif neighbour_ids != self._neighbour_ids:
+            raise ValueError("neighbour graph changed; call reset before changing it")
+
         self.neighbours = sliced_graph
         n = len(sliced_graph)
         rotations = self.offset_rotations.value.reshape(3, self.H_p, 3)
         z_sum = np.zeros((3, self.H_p))
-        for info in sliced_graph.values():
+        if self.predicted_positions is None:
+            own_nominal = np.repeat(own_state[:3, None], self.H_p, axis=1)
+        else:
+            previous = self.predicted_positions
+            own_nominal = np.column_stack((previous[:, 2:], previous[:, -1]))
+            own_nominal += (own_state[:3] - previous[:, 1])[:, None]
+
+        for neighbour_id, info in sliced_graph.items():
             p_j = self.dynamics.predict_neighbour_positions(
                 info.state, info.previous_u, info.dynamics
-            )
+            ).reshape(self.H_p, 3).T
             rotated_offset = np.einsum(
                 "ahb,b->ah", rotations, info.dynamics._d.reshape(3)
             )
-            z_sum += p_j.reshape(self.H_p, 3).T - rotated_offset
+            z_sum += p_j - rotated_offset
+
+            separation = own_nominal - p_j
+            distances = np.linalg.norm(separation, axis=0)
+            normals = np.zeros((3, self.H_p))
+            normals[0] = 1.0 if own_id < neighbour_id else -1.0
+            np.divide(
+                separation,
+                distances[None, :],
+                out=normals,
+                where=distances[None, :] > 1e-12,
+            )
+            self.safety_planes[neighbour_id].value = np.vstack(
+                (normals, np.sum(normals * p_j, axis=0))
+            )
+
         self.neighbour_z_sum.value = z_sum
         self.neighbour_z_sum_scaled.value = z_sum / (n + 1)
         self.consensus_scale.value = n / (n + 1)

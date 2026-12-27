@@ -47,11 +47,14 @@ def distance_cost(
     """
     Error in the formations center to the destination
     """
-    tgt = (
-        ctrl.xtarget[:, step + 1]
-        + ctrl.offset_rotations[:, 3 * step : 3 * step + 3] @ ctrl.offset
-    )
+    tgt = ctrl.xtarget[:, step + 1] + ctrl.offset_reference[:, step]
     return weight * cp.sum_squares(ctrl.pos(step + 1) - tgt)
+
+
+def velocity_tracking_cost(ctrl, step, weight=1.0):
+    return weight * cp.sum_squares(
+        ctrl.vel(step + 1) - ctrl.vtarget[:, step + 1]
+    )
 
 
 def vargas_distance_cost(ctrl, step, lam=0.8):
@@ -66,6 +69,13 @@ def vargas_distance_cost(ctrl, step, lam=0.8):
     return lam * cp.sum_squares(error)
 
 
+def safety_distance_constraint(ctrl, step):
+    return [
+        plane[:3, step] @ ctrl.pos(step + 1) >= ctrl.D + plane[3, step]
+        for plane in ctrl.safety_planes.values()
+    ]
+
+
 def vargas_energy_cost(ctrl, step, gamma=300.0, w=(1.0, 1.0, 1.0, 1.0)):
     w = np.asarray(w, dtype=float).reshape(4)
     return gamma * cp.sum_squares(cp.multiply(w, ctrl.u[:, step]))
@@ -77,5 +87,7 @@ def apply_core_rules(ctrl: "DistributedMPCController"):
     # Motor bounds only apply over the active control horizon H_u
     ctrl.add_constraint(motor_force_bounds, steps=range(0, ctrl.H_u))
     ctrl.add_cost(distance_cost, steps=range(0, ctrl.H_p))
+    ctrl.add_cost(velocity_tracking_cost, steps=range(0, ctrl.H_p))
     ctrl.add_cost(vargas_energy_cost, steps=range(0, ctrl.H_u))
     ctrl.add_cost(vargas_distance_cost, steps=range(0, ctrl.H_p))
+    ctrl.add_constraint(safety_distance_constraint, steps=range(0, ctrl.H_p))

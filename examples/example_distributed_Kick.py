@@ -162,7 +162,7 @@ logger = Logger(
 def collect_neighbours(
     obs_dict: dict, action_array: np.ndarray, num_drones: int, dynamics=dynamics
 ) -> dict[int, DistributedDataBundle]:
-    """One DistributedDataBundle per drone: 12-D state [pos, q_xyz, vel, pqr],
+    """One DistributedDataBundle per drone: flat 12-D state [pos, q_xyz, vel, pqr],
     last applied action, and the drone's dynamics, keyed by drone id."""
 
     assert action_array.shape == (num_drones, 4)
@@ -170,7 +170,7 @@ def collect_neighbours(
 
     state_dict = {}
     for idx in range(num_drones):
-        curr_state = np.asarray(unpack_state(obs_dict[idx]))
+        curr_state = np.concatenate(unpack_state(obs_dict[idx]))
         action = action_array[idx, :]
         state_dict[idx] = DistributedDataBundle(
             curr_state, action, dynamics=dynamics[idx]
@@ -322,7 +322,9 @@ try:
         # 2. Broadcast/update neighbor states, previous inputs, and offsets
         for drone_id, neighbour_ids in indices_graph.items():
             subset = {k: neighbour_dict[k] for k in neighbour_ids}
-            controllers[drone_id].update_neighbour_information(subset)
+            controllers[drone_id].update_neighbour_information(
+                subset, neighbour_dict[drone_id].state, drone_id
+            )
 
         # 3. Solve distributed MPC for each drone independently
         for drone_id in range(NUM_DRONES):

@@ -1,10 +1,14 @@
 import json
 import os
 import time
+from pathlib import Path
 
 import numpy as np
 import pybullet as p
 import sys
+import cvxpy as cp
+import osqp
+from scipy.sparse import vstack
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -23,7 +27,11 @@ from src.MPC.DISTRIBUTED.controller import (
 from utils import metrics
 from utils.graph_drones import place_drones, radius_graph_dict
 from utils.formation import assign_offsets_to_positions, generate_circle_offsets
-from utils.pybullet_debug import draw_target_markers, draw_waypoints
+from utils.pybullet_debug import (
+    draw_safety_spheres,
+    draw_target_markers,
+    draw_waypoints,
+)
 from rules.soft_angle import apply as apply_soft_angle
 
 # Metrics-harness knobs; SWARM_TRACE=1 by default (set SWARM_TRACE=0 to opt out).
@@ -165,7 +173,7 @@ logger = Logger(
 def collect_neighbours(
     obs_dict: dict, action_array: np.ndarray, num_drones: int, dynamics=dynamics
 ) -> dict[int, DistributedDataBundle]:
-    """One DistributedDataBundle per drone: 12-D state [pos, q_xyz, vel, pqr],
+    """One DistributedDataBundle per drone: flat 12-D state [pos, q_xyz, vel, pqr],
     last applied action, and the drone's dynamics, keyed by drone id."""
 
     assert action_array.shape == (num_drones, 4)
@@ -173,7 +181,7 @@ def collect_neighbours(
 
     state_dict = {}
     for idx in range(num_drones):
-        curr_state = np.asarray(unpack_state(obs_dict[idx]))
+        curr_state = np.concatenate(unpack_state(obs_dict[idx]))
         action = action_array[idx, :]
         state_dict[idx] = DistributedDataBundle(
             curr_state, action, dynamics=dynamics[idx]
@@ -248,6 +256,7 @@ try:
 
     prediction_debug_item_ids = [[] for _ in range(NUM_DRONES)]
     client_id = env.getPyBulletClient()
+    safety_sphere_body_ids = []
     target_marker_debug_item_ids = []
     last_marker_targets = None
 
@@ -329,13 +338,132 @@ try:
         # 2. Broadcast/update neighbor states, previous inputs, and offsets
         for drone_id, neighbour_ids in indices_graph.items():
             subset = {k: neighbour_dict[k] for k in neighbour_ids}
-            controllers[drone_id].update_neighbour_information(subset)
+            controllers[drone_id].update_neighbour_information(
+                subset, neighbour_dict[drone_id].state, drone_id
+            )
 
         # 3. Solve distributed MPC for each drone independently
         for drone_id in range(NUM_DRONES):
-            action_array[drone_id, :] = controllers[drone_id].computeControlFromState(
-                env.CTRL_TIMESTEP, obs[drone_id], centre_path, waypoint=target_pos
-            )
+            controller = controllers[drone_id]
+            try:
+                action_array[drone_id, :] = controller.computeControlFromState(
+                    env.CTRL_TIMESTEP, obs[drone_id], centre_path, waypoint=target_pos
+                )
+            except RuntimeError:
+                try:
+                    problem = getattr(controller, "problem", None)
+                    stats = getattr(problem, "solver_stats", None)
+                    info = getattr(getattr(stats, "extra_stats", None), "info", None)
+                    original_status = getattr(problem, "status", None)
+                    osqp_info = {
+                        key: getattr(info, key, None)
+                        for key in (
+                            "status",
+                            "status_val",
+                            "iter",
+                            "prim_res",
+                            "dual_res",
+                            "run_time",
+                            "obj_val",
+                            "rho_updates",
+                            "rho_estimate",
+                        )
+                    }
+                    snapshot = {
+                        "loop": {
+                            "i": int(i),
+                            "t": float(t),
+                            "drone_id": int(drone_id),
+                        },
+                        "problem": {
+                            "status": original_status,
+                            "solver_name": getattr(stats, "solver_name", None),
+                            "solve_time": getattr(stats, "solve_time", None),
+                            "num_iters": getattr(stats, "num_iters", None),
+                        },
+                        "osqp": osqp_info,
+                        "obs": np.asarray(obs[drone_id]).tolist(),
+                        "parameters": [
+                            {
+                                "name": parameter.name(),
+                                "shape": list(parameter.shape),
+                                "value": np.asarray(parameter.value).tolist(),
+                            }
+                            for parameter in problem.parameters()
+                            if parameter.value is not None
+                        ],
+                    }
+                    print(
+                        f"Original QP failure: i={i}, t={t}, drone_id={drone_id}, "
+                        f"status={snapshot['problem']['status']}, "
+                        f"solver_name={snapshot['problem']['solver_name']}, "
+                        f"osqp_status={osqp_info['status']}, "
+                        f"status_val={osqp_info['status_val']}, "
+                        f"iter={osqp_info['iter']}, "
+                        f"prim_res={osqp_info['prim_res']}, "
+                        f"dual_res={osqp_info['dual_res']}, "
+                        f"run_time={osqp_info['run_time']}, "
+                        f"solve_time={snapshot['problem']['solve_time']}, "
+                        f"num_iters={snapshot['problem']['num_iters']}"
+                    )
+
+                    problem_data = problem.get_problem_data(cp.OSQP)[0]
+                    P = problem_data["P"].tocsc()
+                    A = vstack(
+                        (problem_data["A"], problem_data["F"]), format="csc"
+                    )
+                    lower = np.concatenate(
+                        (
+                            np.asarray(problem_data["b"]).reshape(-1),
+                            np.full(problem_data["F"].shape[0], -np.inf),
+                        )
+                    )
+                    upper = np.concatenate(
+                        (
+                            np.asarray(problem_data["b"]).reshape(-1),
+                            np.asarray(problem_data["G"]).reshape(-1),
+                        )
+                    )
+                    manifest = {
+                        "format": "cvxpy-osqp-qpsnapshot-v1",
+                        "versions": {
+                            "python": sys.version,
+                            "cvxpy": cp.__version__,
+                            "osqp": osqp.__version__,
+                        },
+                        "arrays": {
+                            "P": list(P.shape),
+                            "A": list(A.shape),
+                            "q": list(np.shape(problem_data["q"])),
+                            "l": list(lower.shape),
+                            "u": list(upper.shape),
+                        },
+                        "config": {
+                            "num_drones": int(NUM_DRONES),
+                            "seed": int(SEED),
+                            "H_p": int(H_P),
+                            "H_u": int(H_U),
+                        },
+                    }
+                    np.savez_compressed(
+                        Path(OUT_DIR) / f"qp_failure_i{drone_id}_step{i}.npz",
+                        P_data=P.data,
+                        P_indices=P.indices,
+                        P_indptr=P.indptr,
+                        P_shape=np.asarray(P.shape, dtype=int),
+                        A_data=A.data,
+                        A_indices=A.indices,
+                        A_indptr=A.indptr,
+                        A_shape=np.asarray(A.shape, dtype=int),
+                        q=np.asarray(problem_data["q"]),
+                        l=lower,
+                        u=upper,
+                        snapshot=json.dumps(snapshot),
+                        manifest=json.dumps(manifest),
+                    )
+                except Exception:
+                    pass
+                raise
             draw_prediction_points(
                 client_id,
                 controllers[drone_id].predicted_positions,
@@ -366,6 +494,9 @@ try:
         # 5. Step environment
         step_t0 = time.perf_counter()
         obs, _, terminated, truncated, _ = env.step(action_array)
+        draw_safety_spheres(
+            client_id, obs[:, 0:3], SAFETY_DISTANCE, safety_sphere_body_ids
+        )
         if TRACE:
             tr_wall_ms.append((time.perf_counter() - step_t0) * 1e3)
         formation_position = (
