@@ -213,10 +213,10 @@ class FullMPCController(BaseControl, ControllerTemplate):
         self,
         control_timestep,
         state,
-        target_pos:np.ndarray,
-        target_rpy:np.ndarray=np.zeros(3),
-        target_vel:np.ndarray=np.zeros(3),
-        target_rpy_rates:np.ndarray=np.zeros(3),
+        target_pos: np.ndarray,
+        target_rpy=np.zeros(3),
+        target_vel=np.zeros(3),
+        target_rpy_rates=np.zeros(3),
     ):
 
         # Unpack the state coming from the API
@@ -232,10 +232,7 @@ class FullMPCController(BaseControl, ControllerTemplate):
             ]
         )
 
-        # Single end point tracking - We only pass the end point velocity or position
-        #   - Use self.xtarget[-1] and self.vtarget[-1] in the cost function
-        # Continuous tracking - We pass the entire trajectory of positions and velocities across the horizon
-        #   - Use self.xtarget and self.vtarget in the cost function
+        # Set the target
         if target_pos.shape == (3,) or target_pos.shape == (3, 1):
             self.xtarget.value = np.tile(np.reshape(target_pos, (3, 1)), self.horizon + 1)
         else:

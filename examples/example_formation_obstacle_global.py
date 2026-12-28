@@ -15,6 +15,7 @@ import pybullet as p
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from gym_pybullet_drones.utils.enums import DroneModel, Physics
+from gym_pybullet_drones.utils.Logger import Logger
 from gym_pybullet_drones.utils.utils import sync
 
 from geometry.wall_geometry import ObstacleFrame, vertical_s_openings, window_opening
@@ -26,7 +27,12 @@ from src.MPC.DISTRIBUTED.controller import (
     DistributedMPCController,
     unpack_state,
 )
-from tries.combined_world_trajectory_mpc import ChaseCamera, draw_reference, obstacle_contacts
+from tries.combined_world_trajectory_mpc import (
+    ChaseCamera,
+    draw_prediction,
+    draw_reference,
+    obstacle_contacts,
+)
 from world_generation import world_config as cfg
 from world_generation.geometry import ObstacleSet
 from world_generation.obstacle_spawning import spawn_world
@@ -45,13 +51,14 @@ MAX_TIME_FACTOR = 2.0
 WAIT = (0.3, 0.8)
 R = cfg.R_DRONE + cfg.DELTA
 AVOIDANCE = dict(L=0.8, aim_margin=cfg.R_F + R + 0.1, detect=4.0, approach=5.0,
-                 leave=2.0, lateral=1.5)
+                 leave=1.0, lateral=1.5)
 OPENINGS = {"window": window_opening, "vertical_s": vertical_s_openings}
 SWARM_OVERRIDES = {
     "WINDOW_HOLE_SIZE": cfg.SWARM_WINDOW_HOLE_SIZE,
     "VERTICAL_S_HIGH_BOTTOM": cfg.SWARM_VERTICAL_S_HIGH_BOTTOM,
 }
 CAM_DISTANCE, CAM_PITCH = 4.0, -35.0
+TARGET_COLOR, TARGET_POINT_SIZE = [1.0, 0.84, 0.0], 10
 RESULTS_DIR = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "results", "example_formation_obstacle_global")
 )
@@ -67,6 +74,8 @@ def build_parser():
     parser.add_argument("--no-wait", action="store_true",
                         help="do not pause the shared reference clock")
     parser.add_argument("--no-gui", action="store_true")
+    parser.add_argument("--draw-predictions", action="store_true",
+                        help="draw each drone's full prediction horizon in the GUI")
     return parser
 
 
@@ -101,9 +110,6 @@ def drone_velocity_reference(ctrl, center_path, state, dt):
 def update_swarm_corridor(controllers, updates, center, center_path):
     center_path = np.asarray(center_path, dtype=float)
     center = np.asarray(center, dtype=float)
-    for ctrl in controllers:
-        ctrl.corridor_shared_position = center.copy()
-        ctrl.corridor_shared_path = center_path.T.copy()
     if not updates:
         guided_path = center_path
     elif len(updates) != len(controllers):
@@ -121,6 +127,22 @@ def update_swarm_corridor(controllers, updates, center, center_path):
     return guided_path
 
 
+def _save_logs_and_close(env, logger, name):
+    try:
+        if np.any(logger.counters):
+            logger.save()
+            logger.save_as_csv(name)
+    finally:
+        env.close()
+
+
+def _hidden_obstacle_distances(hidden, positions):
+    return np.array([
+        ObstacleSet(h.obstacle.convex_parts()).distance_lb(positions)
+        for h in hidden
+    ])
+
+
 def run_dpc(args):
     scenario = build_scenario(args.seed, **SWARM_OVERRIDES)
     world, traj = scenario.world, scenario.traj
@@ -133,6 +155,19 @@ def run_dpc(args):
     world.drone_starts = traj.pos(0.0) + formation_offsets(N_DRONES, cfg.R_F)
     initial_xyzs = world.drone_starts.copy()
     n_drones = len(initial_xyzs)
+    name = f"example_formation_obstacle_global_seed{args.seed}"
+    if args.only:
+        name += f"_{args.only}"
+    if args.no_avoidance:
+        name += "_no_avoidance"
+    if args.no_wait:
+        name += "_no_wait"
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+    logger = Logger(
+        logging_freq_hz=DPC_CONTROL_FREQ,
+        num_drones=n_drones,
+        output_folder=RESULTS_DIR,
+    )
     offsets = formation_offsets(n_drones, cfg.R_F)
     graph = swarm_neighbour_graph(initial_xyzs)
     dt = 1.0 / DPC_CONTROL_FREQ
@@ -167,6 +202,15 @@ def run_dpc(args):
         for ctrl, offset in zip(controllers, offsets):
             ctrl.set_offset(offset.reshape(3, 1))
 
+        target_velocities = [None] * n_drones
+        for drone_id, ctrl in enumerate(controllers):
+            reference_tracking.apply(
+                ctrl,
+                target_source=lambda current, drone_id=drone_id: (
+                    current.xtarget.value.copy(), target_velocities[drone_id].copy()
+                ),
+            )
+
         updates = []
         if not args.no_avoidance:
             obstacles = [h.obstacle for h in hidden]
@@ -188,6 +232,8 @@ def run_dpc(args):
         if env.GUI:
             draw_reference(env.CLIENT, traj)
             camera = ChaseCamera(env.CLIENT, traj, dt)
+            target_debug_ids = []
+            prediction_debug_ids = [[] for _ in controllers]
             center = initial_xyzs.mean(axis=0)
             p.resetDebugVisualizerCamera(
                 cameraDistance=CAM_DISTANCE,
@@ -215,6 +261,8 @@ def run_dpc(args):
             if ref_clock > traj.T + END_MARGIN_SEC:
                 break
 
+            for drone_id in range(n_drones):
+                logger.log(drone=drone_id, timestamp=t, state=obs[drone_id])
             ref_times = reference_horizon_times(ref_clock, dt, DPC_HORIZON, reference_rate)
             center_path = np.array([traj.pos(t_ref) for t_ref in ref_times])
             center_path = update_swarm_corridor(controllers, updates, center, center_path)
@@ -248,6 +296,10 @@ def run_dpc(args):
                 except RuntimeError as err:
                     stopped = f"t = {t:.2f} s: {err}"
                     break
+                if env.GUI and args.draw_predictions:
+                    draw_prediction(
+                        env.CLIENT, ctrl.predicted_positions, prediction_debug_ids[drone_id]
+                    )
                 solve_ms.append(1000 * (time.perf_counter() - call_start))
                 rule_slack = ctrl._slacks.get("corridor")
                 step_slack.append(
@@ -266,9 +318,14 @@ def run_dpc(args):
                 physics_ticks += 1
             if env.GUI:
                 camera.update(ref_clock, obs[:, 0:3].mean(axis=0))
+                target_positions = controllers[0].xtarget.value[:, 1:2]
+                draw_prediction(
+                    env.CLIENT, target_positions, target_debug_ids,
+                    color=TARGET_COLOR, point_size=TARGET_POINT_SIZE,
+                )
                 sync(i, start, dt)
     finally:
-        env.close()
+        _save_logs_and_close(env, logger, name)
 
     if not path:
         print(f"DPC STOPPED at {stopped or 'before the first control step'}")
@@ -280,10 +337,7 @@ def run_dpc(args):
     error = np.linalg.norm(center_path - ref, axis=1)
     all_positions = path.reshape(-1, 3)
     known = world.obstacle_set().distance_lb(all_positions)
-    walls = np.array([
-        ObstacleSet(obstacle.convex_parts()).distance_lb(all_positions)
-        for obstacle in hidden
-    ])
+    walls = _hidden_obstacle_distances(hidden, all_positions)
     if stopped:
         print(f"DPC STOPPED at {stopped}")
     print(f"distance to goal at the end: {np.linalg.norm(center_path[-1] - traj.pos(traj.T)):.2f} m")
@@ -296,14 +350,6 @@ def run_dpc(args):
     if solve_ms:
         print(f"flight time {t_log[-1]:.1f} s, reference waited {t_log[-1] - clock[-1]:.1f} s; "
               f"mean DPC solve {np.mean(solve_ms):.1f} ms")
-    os.makedirs(RESULTS_DIR, exist_ok=True)
-    name = f"example_formation_obstacle_global_seed{args.seed}"
-    if args.only:
-        name += f"_{args.only}"
-    if args.no_avoidance:
-        name += "_no_avoidance"
-    if args.no_wait:
-        name += "_no_wait"
     np.savez(os.path.join(RESULTS_DIR, name + ".npz"), t=t_log, clock=clock, pos=path,
              ref=ref, known=known, hidden=walls,
              hidden_kinds=[h.kind for h in hidden], hidden_legs=[h.leg for h in hidden],

@@ -273,11 +273,17 @@ def apply(
     ctrl.corridor_box = 0  # index of the box in use, for logging
     ctrl.corridor_wall = 0  # several walls: the wall that box belongs to (first wall not passed yet)
 
-    # created inside apply
+    # Keep explicit shared inputs available to the pre-solve hook.
+    latest_shared_position = None
+    latest_shared_path = None
+
     def update(ctrl, shared_position=None, shared_path=None):
-        if shared_position is None:
-            shared_position = getattr(ctrl, "corridor_shared_position", None)
-        p_world = ctrl.x0.value[0:3] if shared_position is None else np.asarray(shared_position)
+        nonlocal latest_shared_position, latest_shared_path
+        if shared_position is not None:
+            latest_shared_position = np.asarray(shared_position, dtype=float).copy()
+        if shared_path is not None:
+            latest_shared_path = np.asarray(shared_path, dtype=float).copy()
+        p_world = ctrl.x0.value[0:3] if latest_shared_position is None else latest_shared_position
         current = ctrl.corridor_current = choose_obstacle(
             obstacles, ctrl.corridor_current, p_world, detect, lateral) or nothing
         frame, walls, arena_lo, arena_hi = (current[k] for k in ("frame", "walls", "arena_lo", "arena_hi"))
@@ -299,73 +305,23 @@ def apply(
         # remember box
         ctrl.corridor_wall = next((j for j, wall in enumerate(walls) if wall["box"] != 2), max(len(walls) - 1, 0))
         ctrl.corridor_box = walls[ctrl.corridor_wall]["box"] if walls else 0
-        # is reference_tracking.py in use, and has it already filled its reference?
-        # IT runs first, so yes
-        if getattr(ctrl, "ref_pos", None) is not None and ctrl.ref_pos.value is not None:
-            # IMPROVED: a reference for every step (rules/reference_tracking.py). Each reference
-            # point is moved toward the opening according to ITS OWN x, so the MPC sees the
-            # whole detour ahead (shift, opening, return) instead of one moving point.
-            # copy reference into P
-            P = frame.to_local(ctrl.ref_pos.value.T).T
-            # loop over horizon
-            # The reference does not wait for the drone: its points can already be behind a wall the
-            # drone has not passed. Bring them back in front of that wall first, so they aim at ITS
-            # opening. Otherwise they aim at the next walls, and with close walls (vertical S: one
-            # opening up, the next one down) the drone stays stuck in front of the first one.
-            held = hold_in_front(P, hi[0], current)
-            # points held at one y must not ask for a sideways speed either (the speed of the bend)
-            V = ctrl.ref_vel.value.T @ frame.R.T
-            V[held:, 1] = 0.0
-            ctrl.ref_vel.value = (V @ frame.R).T
-            P[0] = np.clip(P[0], lo[0], hi[0])
-            for k in range(P.shape[1]):
-                if guidance:
-                    weights = [guidance_weight(P[0, k], wall["entry_x"], wall["exit_x"], approach, wall["leave"],
-                                               side_distance(P[1, k], wall, lateral))
-                               if wall["seen"] else 0.0 for wall in walls]
-                    P[1:, k] = pull(P[1:, k], weights, walls)
-                P[:, k] = np.clip(P[:, k], lo, hi)  # never ask for a point outside the box
-            P = frame.to_world(P.T).T
-            ctrl.ref_pos.value = P
-            ctrl.xtarget.value = P[:, 0]
-            return
-        # DPC stores its shared centre path as a (3, horizon + 1) target matrix.
-        # Use the same corridor guidance on every point, not Cascade's single-vector target API.
-        path = getattr(ctrl, "corridor_shared_path", None) if shared_path is None else shared_path
-        target_path = ctrl.xtarget.value if path is None else np.asarray(path, dtype=float)
-        if target_path is not None and target_path.ndim == 2:
-            P = frame.to_local(target_path.T).T
-            hold_in_front(P, hi[0], current)
-            P[0] = np.clip(P[0], lo[0], hi[0])
-            for k in range(P.shape[1]):
-                if guidance:
-                    weights = [guidance_weight(P[0, k], wall["entry_x"], wall["exit_x"], approach,
-                                               wall["leave"], side_distance(P[1, k], wall, lateral))
-                               if wall["seen"] else 0.0 for wall in walls]
-                    P[1:, k] = pull(P[1:, k], weights, walls)
-                P[:, k] = np.clip(P[:, k], lo, hi)
-            ctrl.xtarget.value = frame.to_world(P.T).T
-            return
-        # only runs with --cost point
-        # ORIGINAL: one target point for the whole horizon (rules/basic_target.py)
-        target = frame.to_local(ctrl.xtarget.value)
-        if guidance:
-            weights = []
-            for wall in walls:
-                if not wall["seen"]:
-                    weights.append(0.0)
-                    continue
-                # 1 from the entry to the exit of the opening, fading to 0 over `approach` metres
-                # before the entry and `leave` metres after the exit (a sudden jump back to the
-                # reference makes the drone swing past it). After the exit the fade is over at
-                # the latest when the target is reached, or the drone would stop short of it.
-                before = max(wall["entry_x"] - p0[0], 0.0) / approach
-                after = max(p0[0] - wall["exit_x"], 0.0) / np.clip(target[0] - wall["exit_x"], 0.5, leave)
-                weights.append(1.0 if wall["box"] == 1 else float(np.clip(1.0 - max(before, after), 0.0, 1.0)))
-            target[1:] = pull(target[1:], weights, walls)
-        # A target outside the box can only be reached by breaking the limits: the drone
-        # would push against them. Aim at the closest point of the box instead.
-        ctrl.xtarget.value = frame.to_world(np.clip(target, lo, hi))
+        # The common target matrices hold one reference for every horizon step.
+        path = ctrl.xtarget.value if latest_shared_path is None else latest_shared_path
+        P = frame.to_local(path.T).T
+        # Points held at one lateral position must not ask for a sideways speed either.
+        held = hold_in_front(P, hi[0], current)
+        V = ctrl.vtarget.value.T @ frame.R.T
+        V[held:, 1] = 0.0
+        ctrl.vtarget.value = (V @ frame.R).T
+        P[0] = np.clip(P[0], lo[0], hi[0])
+        for k in range(P.shape[1]):
+            if guidance:
+                weights = [guidance_weight(P[0, k], wall["entry_x"], wall["exit_x"], approach, wall["leave"],
+                                           side_distance(P[1, k], wall, lateral))
+                           if wall["seen"] else 0.0 for wall in walls]
+                P[1:, k] = pull(P[1:, k], weights, walls)
+            P[:, k] = np.clip(P[:, k], lo, hi)
+        ctrl.xtarget.value = frame.to_world(P.T).T
     
     # run update thru the hook 
     before_each_solve(ctrl, update)

@@ -484,6 +484,10 @@ class DistributedMPCController(BaseControl, ControllerTemplate):
         return self.H_p
 
     @property
+    def control_horizon(self) -> int:
+        return self.H_u
+
+    @property
     def target(self) -> np.ndarray:
         """Immediate world-frame position reference for this drone."""
         if self.xtarget.value is None or self.offset_rotations.value is None:

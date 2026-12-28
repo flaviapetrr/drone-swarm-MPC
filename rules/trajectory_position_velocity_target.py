@@ -56,7 +56,7 @@ def apply(
         steps=range(0, ctrl.horizon),
     )
 
-    ctrl.add_cost(input_cost, steps=range(0, ctrl.horizon))
+    ctrl.add_cost(input_cost, steps=range(0, ctrl.control_horizon))
 
     # Tracking and effort, unchanged
     ctrl.add_cost(

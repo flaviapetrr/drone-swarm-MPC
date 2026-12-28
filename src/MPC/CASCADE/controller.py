@@ -65,7 +65,6 @@ class CascadeController(BaseControl, ControllerTemplate):
         """
         # Cascaded PID contoller
         self._pid = DSLPIDControl(drone_model=drone_model)
-        self._mass = self._getURDFParameter("m")  # [kg]
 
         """
         Controller Properties
@@ -87,14 +86,11 @@ class CascadeController(BaseControl, ControllerTemplate):
         # Initial Position
         self.x0 = cp.Parameter(6)
         # Target State (position)
-        self.xtarget = cp.Parameter(3)
+        self.xtarget = cp.Parameter((3, self.horizon + 1))
         # Target State (velocity)
-        self.vtarget = cp.Parameter(3)
-        # Slack Variables
-        self._slacks: dict[str, cp.Variable] = {}
+        self.vtarget = cp.Parameter((3, self.horizon + 1))
 
         self._x_pred = None
-        self._u_pred = None
 
         ControllerTemplate.__init__(self)
         self.reset()
@@ -124,9 +120,25 @@ class CascadeController(BaseControl, ControllerTemplate):
             ]
         )
 
-        self.xtarget.value = target_pos
+        if target_pos.shape == (3,) or target_pos.shape == (3, 1):
+            self.xtarget.value = np.tile(
+                np.reshape(target_pos, (3, 1)), self.horizon + 1
+            )
+        else:
+            assert target_pos.shape == (3, self.horizon + 1), (
+                "target_pos must be shape (3,) or (3, horizon + 1)"
+            )
+            self.xtarget.value = target_pos
 
-        self.vtarget.value = target_vel
+        if target_vel.shape == (3,) or target_vel.shape == (3, 1):
+            self.vtarget.value = np.tile(
+                np.reshape(target_vel, (3, 1)), self.horizon + 1
+            )
+        else:
+            assert target_vel.shape == (3, self.horizon + 1), (
+                "target_vel must be shape (3,) or (3, horizon + 1)"
+            )
+            self.vtarget.value = target_vel
 
         """
         MPC trajectory planning
@@ -150,10 +162,6 @@ class CascadeController(BaseControl, ControllerTemplate):
         pid_target_vel = (1.0 - alpha) * self._x_pred[3:6, 0] + alpha * self._x_pred[
             3:6, 1
         ]
-        # Acceleration feedforward. The PID has no input for the planned acceleration, so without
-        # this it only accelerates after a velocity error has built up and lags in every bend. Its
-        # force is ... + D (v_target - v), so adding m a / D to v_target adds exactly m a.
-        pid_target_vel = pid_target_vel + self._mass * self._u_pred[:, 0] / self._pid.D_COEFF_FOR
 
         return self._pid.computeControlFromState(
             control_timestep=control_timestep,
@@ -180,10 +188,9 @@ class CascadeController(BaseControl, ControllerTemplate):
         self.predicted_positions = np.array(self.x.value[0:3, :], copy=True)
 
         self._x_pred = np.array(self.x.value, copy=True)
-        self._u_pred = np.array(self.u.value, copy=True)
 
     def _add_core_constraints(self):
-        apply_core_rules(self, motion_limits=(self.v_max, self.a_max))
+        apply_core_rules(self)
 
     def _unpack_state(self, state):
         # BaseAviary state: pos[0:3], quaternion[3:7], rpy[7:10],

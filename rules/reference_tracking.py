@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -18,9 +19,9 @@ if TYPE_CHECKING:
 #     cost = sum_k  w_pos |p_k - p_ref(t + k dt)|^2 + w_vel |v_k - v_ref(t + k dt)|^2 + w_u |u_k|^2
 #
 # (the standard MPC tracking cost: course handout 06A, the cost on the error to a reference).
-# ref_pos and ref_vel are cp.Parameter's (3 x (N+1)), filled before every solve.
+# The controller's xtarget and vtarget are (3 x (N+1)) Parameters, filled before every solve.
 #
-# Other rules can reshape ctrl.ref_pos before the solve (rules/corridor.py moves it toward the
+# Other rules can reshape ctrl.xtarget before the solve (rules/corridor.py moves it toward the
 # opening of a wall). The script must set ctrl.ref_time = t before every computeControlFromState.
 #
 # WAITING (`wait`): an obstacle that is not in the global plan costs time. If the reference goes on
@@ -35,8 +36,8 @@ if TYPE_CHECKING:
 
 # pos and speed costs
 def tracking_cost(ctrl: "ControllerTemplate", step: int, w_pos: float, w_vel: float):
-    return (w_pos * cp.sum_squares(ctrl.pos(step) - ctrl.ref_pos[:, step])
-            + w_vel * cp.sum_squares(ctrl.vel(step) - ctrl.ref_vel[:, step]))
+    return (w_pos * cp.sum_squares(ctrl.pos(step) - ctrl.xtarget[:, step])
+            + w_vel * cp.sum_squares(ctrl.vel(step) - ctrl.vtarget[:, step]))
 
 
 def input_cost(ctrl: "ControllerTemplate", step: int, w_u: float):
@@ -62,20 +63,32 @@ def clock_rate(traj, clock, position, wait):
 
 def apply(
     ctrl: "ControllerTemplate",
-    traj,                       # the global trajectory: traj.pos(t), traj.vel(t) (planning/trajectory.py)
-    bounds,                     # arena [[min xyz], [max xyz]] (world.bounds)
+    traj=None,                  # the global trajectory: traj.pos(t), traj.vel(t) (planning/trajectory.py)
+    bounds=None,                # arena [[min xyz], [max xyz]] (world.bounds)
     w_pos: float = 10.0,        # same weights as basic_target.py
     w_vel: float = 1.0,
     w_u: float = 0.1,
     wait: tuple[float, float] | None = None,   # [m] (slow, stop): the reference waits for the drone (see WAITING)
+    *,
+    target_source: Callable[["ControllerTemplate"], tuple[np.ndarray, np.ndarray]] | None = None,
 ) -> None:
+    if target_source is not None:
+        if not callable(target_source):
+            raise TypeError("target_source must be callable.")
+        if traj is not None or bounds is not None or wait is not None:
+            raise ValueError("target_source cannot be combined with traj, bounds, or wait.")
+
+        def update(ctrl):
+            ctrl.xtarget.value, ctrl.vtarget.value = target_source(ctrl)
+
+        before_each_solve(ctrl, update)
+        return
+    if traj is None or bounds is None:
+        raise TypeError("apply() requires traj and bounds unless target_source is provided.")
     if wait is not None and not 0.0 <= wait[0] < wait[1]:
         raise ValueError("wait must be (slow, stop) with 0 <= slow < stop.")
     N = ctrl.horizon
     lo, hi = np.asarray(bounds[0], dtype=float), np.asarray(bounds[1], dtype=float)
-    # empty slots for target pos and speed
-    ctrl.ref_pos = cp.Parameter((3, N + 1))
-    ctrl.ref_vel = cp.Parameter((3, N + 1))
     ctrl.ref_time = 0.0   # real time, set by the script
     ctrl.ref_clock = 0.0  # time at which the trajectory is read (= ref_time without `wait`)
     last_time = 0.0       # ref_time at the previous solve
@@ -93,13 +106,12 @@ def apply(
         p_ref = np.array([traj.pos(t) for t in times]).T  # (3, N+1)
         # same for speed
         v_ref = np.array([traj.vel(t) for t in times]).T
-        # put values in the slots
-        ctrl.ref_pos.value, ctrl.ref_vel.value = p_ref, v_ref
-        ctrl.xtarget.value = p_ref[:, 0]  # for logging: the reference of step 0
+        # Set the full target horizon; other rules can edit it in later hooks.
+        ctrl.xtarget.value, ctrl.vtarget.value = p_ref, v_ref
     
     # update thru hook
     before_each_solve(ctrl, update) # first, runs before corridor
     
     ctrl.add_constraint(bounds_constraint(lo, hi), steps=range(0, N))
     ctrl.add_cost(lambda c, k: tracking_cost(c, k, w_pos, w_vel), steps=range(0, N + 1))
-    ctrl.add_cost(lambda c, k: input_cost(c, k, w_u), steps=range(0, N))
+    ctrl.add_cost(lambda c, k: input_cost(c, k, w_u), steps=range(ctrl.control_horizon))

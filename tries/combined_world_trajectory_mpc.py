@@ -109,13 +109,13 @@ def draw_reference(client, traj):
         p.addUserDebugLine(a, b, REF_COLOR, lineWidth=2, physicsClientId=client)
 
 
-def draw_prediction(client, positions, item_ids):
-    """Red points of the MPC predicted positions (3, horizon + 1), replacing the old ones."""
+def draw_prediction(client, positions, item_ids, color=PRED_COLOR, point_size=3):
+    """Draw MPC predicted positions (3, horizon + 1), replacing the old points."""
     for item_id in item_ids:
         p.removeUserDebugItem(item_id, physicsClientId=client)
     item_ids.clear()
     pts = positions.T.tolist()
-    item_ids.append(p.addUserDebugPoints(pts, [PRED_COLOR] * len(pts), pointSize=3,
+    item_ids.append(p.addUserDebugPoints(pts, [color] * len(pts), pointSize=point_size,
                                          physicsClientId=client))
 
 

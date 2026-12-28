@@ -64,6 +64,18 @@ class ControllerTemplate(ABC):
     def u(self) -> cp.Variable:
         return self._u
 
+    @property
+    def horizon(self) -> int:
+        return self._horizon
+
+    @horizon.setter
+    def horizon(self, value: int) -> None:
+        self._horizon = value
+
+    @property
+    def control_horizon(self) -> int:
+        return self._u.shape[1]
+
     def add_constraint(self, rule: ConstraintRule, steps: Iterable[int]) -> None:
         steps = list(steps)
         self._check_steps(steps, max_k=self.horizon)
