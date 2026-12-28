@@ -89,6 +89,7 @@ SERPENTINE_SPACING = 1.5      # [m] between consecutive baffles along u
 VERTICAL_S_COUNT = 3          # full-width bars, alternating low / high
 VERTICAL_S_LOW_TOP = 2.2      # [m] low bars: z in [0, LOW_TOP]   (pass above, up to the virtual ceiling)
 VERTICAL_S_HIGH_BOTTOM = 1.6  # [m] high bars: z in [HIGH_BOTTOM, ceiling]   (pass below)
+SWARM_VERTICAL_S_HIGH_BOTTOM = 1.85  # [m] leave room below high bars for the 3-drone formation
 VERTICAL_S_SPACING = 1.5      # [m] between consecutive bars along u
 SHORT_S_COUNT = 2             # serpentine / vertical S fallback when the 3-part one does not fit
 SHORT_S_SPACING = 1.2         # [m] spacing of the fallback

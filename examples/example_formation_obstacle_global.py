@@ -1,7 +1,7 @@
-"""DPC formation follows a global corridor reference through a hidden window.
+"""DPC formation follows a global corridor reference through hidden windows and vertical S obstacles.
 
 Run from the repository root:
-    uv run python examples/example_formation_obstacle_global.py [--no-gui]
+    uv run python examples/example_formation_obstacle_global.py [--seed 0] [--no-gui]
 """
 
 import argparse
@@ -17,8 +17,8 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from gym_pybullet_drones.utils.enums import DroneModel, Physics
 from gym_pybullet_drones.utils.utils import sync
 
-from geometry.wall_geometry import ObstacleFrame, window_opening
-from planning.trajectory import fit_trajectory
+from geometry.wall_geometry import ObstacleFrame, vertical_s_openings, window_opening
+from planning.scenario import build_scenario
 from rules import corridor, reference_tracking
 from src.DRONE.drone_model import OurModel
 from src.MPC.DISTRIBUTED.controller import (
@@ -30,7 +30,6 @@ from tries.combined_world_trajectory_mpc import ChaseCamera, draw_reference, obs
 from world_generation import world_config as cfg
 from world_generation.geometry import ObstacleSet
 from world_generation.obstacle_spawning import spawn_world
-from world_generation.scenes import corridor_window
 from world_generation.world import formation_offsets
 from utils.graph_drones import radius_graph_dict
 
@@ -47,6 +46,11 @@ WAIT = (0.3, 0.8)
 R = cfg.R_DRONE + cfg.DELTA
 AVOIDANCE = dict(L=0.8, aim_margin=cfg.R_F + R + 0.1, detect=4.0, approach=5.0,
                  leave=2.0, lateral=1.5)
+OPENINGS = {"window": window_opening, "vertical_s": vertical_s_openings}
+SWARM_OVERRIDES = {
+    "WINDOW_HOLE_SIZE": cfg.SWARM_WINDOW_HOLE_SIZE,
+    "VERTICAL_S_HIGH_BOTTOM": cfg.SWARM_VERTICAL_S_HIGH_BOTTOM,
+}
 CAM_DISTANCE, CAM_PITCH = 4.0, -35.0
 RESULTS_DIR = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "results", "example_formation_obstacle_global")
@@ -55,6 +59,9 @@ RESULTS_DIR = os.path.abspath(
 
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--seed", type=int, default=0, help="generated world seed")
+    parser.add_argument("--only", choices=OPENINGS, default=None,
+                        help="keep only this kind of hidden obstacle")
     parser.add_argument("--no-avoidance", action="store_true",
                         help="comparison run without the corridor rule")
     parser.add_argument("--no-wait", action="store_true",
@@ -67,19 +74,8 @@ def advance_reference_clock(traj, clock, last_time, now, center, wait):
     return clock + (now - last_time) * reference_tracking.clock_rate(traj, clock, center, wait)
 
 
-def set_swarm_initial_slots(world):
-    world.drone_starts = world.start.center + formation_offsets(N_DRONES, cfg.R_F)
-    world.drone_starts[:, 2] = cfg.DRONE_START_Z
-
-
 def reference_horizon_times(clock, dt, horizon, rate):
     return clock + dt * rate * np.arange(horizon + 1)
-
-
-def swarm_initial_positions(world, traj):
-    starts = world.drone_starts.copy()
-    starts[:, 2] = traj.pos(0.0)[2]
-    return starts
 
 
 def swarm_neighbour_graph(initial_xyzs):
@@ -126,10 +122,16 @@ def update_swarm_corridor(controllers, updates, center, center_path):
 
 
 def run_dpc(args):
-    world, hidden = corridor_window(swarm=True)
-    set_swarm_initial_slots(world)
-    traj, _ = fit_trajectory(world, world.via_points())
-    initial_xyzs = swarm_initial_positions(world, traj)
+    scenario = build_scenario(args.seed, **SWARM_OVERRIDES)
+    world, traj = scenario.world, scenario.traj
+    hidden = [h for h in scenario.hidden
+              if h.kind in OPENINGS and args.only in (None, h.kind)]
+    if not hidden:
+        raise ValueError(f"seed {args.seed} has no selected hidden obstacle")
+    print(f"seed {args.seed}: reference T = {traj.T:.1f} s, "
+          f"{len(hidden)} of {len(scenario.hidden)} hidden obstacles selected")
+    world.drone_starts = traj.pos(0.0) + formation_offsets(N_DRONES, cfg.R_F)
+    initial_xyzs = world.drone_starts.copy()
     n_drones = len(initial_xyzs)
     offsets = formation_offsets(n_drones, cfg.R_F)
     graph = swarm_neighbour_graph(initial_xyzs)
@@ -143,7 +145,7 @@ def run_dpc(args):
         pyb_freq=FREQ,
         ctrl_freq=FREQ,
         gui=not args.no_gui,
-        record=True,
+        record=False,
         obstacles=False,
         user_debug_gui=False,
     )
@@ -167,11 +169,17 @@ def run_dpc(args):
 
         updates = []
         if not args.no_avoidance:
-            frame = ObstacleFrame(hidden[0].x, hidden[0].y, hidden[0].yaw)
-            opening = window_opening(hidden[0])
+            obstacles = [h.obstacle for h in hidden]
             updates = [
-                corridor.apply(ctrl, opening, R, bounds=world.bounds,
-                               goal=traj.pos(traj.T), frame=frame, **AVOIDANCE)
+                corridor.apply(
+                    ctrl,
+                    [OPENINGS[h.kind](h.obstacle) for h in hidden],
+                    R,
+                    bounds=world.bounds,
+                    goal=traj.pos(traj.T),
+                    frame=[ObstacleFrame(o.x, o.y, o.yaw) for o in obstacles],
+                    **AVOIDANCE,
+                )
                 for ctrl in controllers
             ]
 
@@ -282,16 +290,24 @@ def run_dpc(args):
     print(f"physics ticks with non-floor contact (any of {n_drones} drones): "
           f"{contacts}/{physics_ticks}")
     print(f"smallest distance (needed {R:.3f} m): known walls {known.min():.3f} m")
-    for distances in walls:
-        print(f"    hidden window: {distances.min():.3f} m")
+    for obstacle, distances in zip(hidden, walls):
+        print(f"    {obstacle.kind} on leg {obstacle.leg}: {distances.min():.3f} m")
     print(f"distance from the reference: mean {error.mean():.3f} m, max {error.max():.3f} m")
     if solve_ms:
         print(f"flight time {t_log[-1]:.1f} s, reference waited {t_log[-1] - clock[-1]:.1f} s; "
               f"mean DPC solve {np.mean(solve_ms):.1f} ms")
     os.makedirs(RESULTS_DIR, exist_ok=True)
-    name = "example_formation_obstacle_global" + ("_no_avoidance" if args.no_avoidance else "")
+    name = f"example_formation_obstacle_global_seed{args.seed}"
+    if args.only:
+        name += f"_{args.only}"
+    if args.no_avoidance:
+        name += "_no_avoidance"
+    if args.no_wait:
+        name += "_no_wait"
     np.savez(os.path.join(RESULTS_DIR, name + ".npz"), t=t_log, clock=clock, pos=path,
-             ref=ref, known=known, hidden=walls, slack=slack)
+             ref=ref, known=known, hidden=walls,
+             hidden_kinds=[h.kind for h in hidden], hidden_legs=[h.leg for h in hidden],
+             slack=slack)
 
 
 if __name__ == "__main__":
