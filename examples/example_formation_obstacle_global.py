@@ -33,6 +33,7 @@ from tries.combined_world_trajectory_mpc import (
     draw_reference,
     obstacle_contacts,
 )
+from utils.pybullet_debug import draw_safety_spheres
 from world_generation import world_config as cfg
 from world_generation.geometry import ObstacleSet
 from world_generation.obstacle_spawning import spawn_world
@@ -76,6 +77,8 @@ def build_parser():
     parser.add_argument("--no-gui", action="store_true")
     parser.add_argument("--draw-predictions", action="store_true",
                         help="draw each drone's full prediction horizon in the GUI")
+    parser.add_argument("--draw-safety-spheres", action="store_true",
+                        help="draw the DPC safety radius around each drone in the GUI")
     return parser
 
 
@@ -234,6 +237,7 @@ def run_dpc(args):
             camera = ChaseCamera(env.CLIENT, traj, dt)
             target_debug_ids = []
             prediction_debug_ids = [[] for _ in controllers]
+            safety_sphere_body_ids = []
             center = initial_xyzs.mean(axis=0)
             p.resetDebugVisualizerCamera(
                 cameraDistance=CAM_DISTANCE,
@@ -242,10 +246,17 @@ def run_dpc(args):
                 cameraTargetPosition=center,
                 physicsClientId=env.CLIENT,
             )
+            if args.draw_safety_spheres:
+                draw_safety_spheres(
+                    env.CLIENT, obs[:, 0:3], cfg.D_MIN, safety_sphere_body_ids
+                )
 
         action = np.zeros((n_drones, 4))
         t_log, clock, path, slack, solve_ms = [], [], [], [], []
         contacts, physics_ticks, stopped = 0, 0, None
+        # Delay timer
+        time.sleep(3.0)
+
         start = time.time()
         ref_clock = last_time = 0.0
 
@@ -317,6 +328,10 @@ def run_dpc(args):
                 contacts += obstacle_contacts(env) > 0
                 physics_ticks += 1
             if env.GUI:
+                if args.draw_safety_spheres:
+                    draw_safety_spheres(
+                        env.CLIENT, obs[:, 0:3], cfg.D_MIN, safety_sphere_body_ids
+                    )
                 camera.update(ref_clock, obs[:, 0:3].mean(axis=0))
                 target_positions = controllers[0].xtarget.value[:, 1:2]
                 draw_prediction(
