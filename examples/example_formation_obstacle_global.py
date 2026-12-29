@@ -1,4 +1,4 @@
-"""DPC formation follows a global corridor reference through hidden windows and vertical S obstacles.
+"""DPC formation follows a global corridor reference through hidden windows, serpentines and vertical S.
 
 Run from the repository root:
     uv run python examples/example_formation_obstacle_global.py [--seed 0] [--no-gui]
@@ -18,7 +18,12 @@ from gym_pybullet_drones.utils.enums import DroneModel, Physics
 from gym_pybullet_drones.utils.Logger import Logger
 from gym_pybullet_drones.utils.utils import sync
 
-from geometry.wall_geometry import ObstacleFrame, vertical_s_openings, window_opening
+from geometry.wall_geometry import (
+    ObstacleFrame,
+    serpentine_openings,
+    vertical_s_openings,
+    window_opening,
+)
 from planning.scenario import build_scenario
 from rules import corridor, reference_tracking
 from src.DRONE.drone_model import OurModel
@@ -51,11 +56,16 @@ MAX_TIME_FACTOR = 2.0
 WAIT = (0.3, 0.8)
 R = cfg.R_DRONE + cfg.DELTA
 AVOIDANCE = dict(L=0.8, aim_margin=cfg.R_F + R + 0.1, detect=4.0, approach=5.0,
-                 leave=1.0, lateral=1.5)
-OPENINGS = {"window": window_opening, "vertical_s": vertical_s_openings}
+                 leave=0.1, lateral=2.3)
+OPENINGS = {
+    "window": window_opening,
+    "vertical_s": vertical_s_openings,
+    "serpentine": serpentine_openings,
+}
 SWARM_OVERRIDES = {
     "WINDOW_HOLE_SIZE": cfg.SWARM_WINDOW_HOLE_SIZE,
     "VERTICAL_S_HIGH_BOTTOM": cfg.SWARM_VERTICAL_S_HIGH_BOTTOM,
+    "SERPENTINE_GAP": cfg.SWARM_SERPENTINE_GAP,
 }
 CAM_DISTANCE, CAM_PITCH = 4.0, -35.0
 TARGET_COLOR, TARGET_POINT_SIZE = [1.0, 0.84, 0.0], 10

@@ -594,3 +594,20 @@ def test_obstacle_aviary_spawns_world():
         np.testing.assert_allclose(xy, world.drone_starts[:, :2], atol=0.05)
     finally:
         env.close()
+
+
+# --- hidden obstacles ---
+
+@pytest.mark.parametrize("yaw_deg", [0, 130])
+def test_route_through_the_hole_of_an_obstacle_counts_as_a_crossing(yaw_deg):
+    """The hole is so wide that the route stays far from the wall pieces: only the footprint tells."""
+    from world_generation.hidden_obstacles import _crosses, _frame
+
+    yaw, origin = np.radians(yaw_deg), np.array([3.0, -2.0, 1.0])
+    u_hat, v_hat = _frame(yaw)
+    u = np.arange(-2.0, 2.0, 0.05)
+    for v, crossing in ((0.0, True), (1.0, True), (-1.0, True), (1.5, False), (-1.5, False)):
+        route = origin + u[:, None] * u_hat + v * v_hat
+        inside = _crosses(origin, yaw, np.array([1.3]), np.array([1.2]), 0.1, route)
+        assert inside.any() == crossing
+        assert np.all(np.abs(u[inside]) <= 0.05 + 1e-9)
