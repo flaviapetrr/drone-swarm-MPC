@@ -41,7 +41,9 @@ fitted to the reference:
   (SERPENTINE_GAP from the other wall) is past the reference;
 - vertical S: first bar low if the reference is below the middle of [high_bottom, low_top].
 Then three checks, all with PASS_RADIUS; a failure tries another anchor:
-1. blocks: the reference trajectory comes closer than PASS_RADIUS to the obstacle;
+1. blocks: the reference trajectory comes closer than PASS_RADIUS to the obstacle, and it goes
+   through the obstacle only once (a route that comes back along the same corridor would cross it
+   a second time, backwards and possibly before its leg);
 2. passage: an explicit path is collision-free with the known and hidden obstacles together
    (is_segment_free, so this is a proof, not an estimate): it leaves the reference
    HIDDEN_PASS_LEAD before the footprint, goes through the centre of every opening (hole or gap)
@@ -364,6 +366,14 @@ def _local_parts(obs, lo, hi):
             if np.all(part.aabb_max >= lo) and np.all(part.aabb_min <= hi)]
 
 
+def _crosses(origin, heading, left, right, length, points):
+    """(n,) bool: which points lie in the footprint of the obstacle, openings included."""
+    u_hat, v_hat = _frame(heading)
+    d = np.asarray(points, dtype=float)[:, :2] - origin[:2]
+    u, v = d @ u_hat[:2], d @ v_hat[:2]
+    return (np.abs(u) <= length / 2) & (v <= np.max(left)) & (v >= -np.max(right))
+
+
 def _try_anchor(world, cand, tt, i, kind, count, spacing, placed, p, rng):
     """Build and check one obstacle at sample i. Returns a HiddenObstacle or a failure reason."""
     s, pts = cand["s"], cand["points"]
@@ -388,7 +398,7 @@ def _try_anchor(world, cand, tt, i, kind, count, spacing, placed, p, rng):
     if not hit.any():
         return "not_blocking"
     near = np.abs(s - s[i]) <= length / 2 + p["HIDDEN_PASS_LEAD"]
-    if np.any(hit & ~near):
+    if np.any((hit | _crosses(origin, heading, *measured, length, pts)) & ~near):
         return "hits_reference_elsewhere"
 
     # 3. anchored in the known walls, outside every clearing

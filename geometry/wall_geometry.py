@@ -127,6 +127,19 @@ def vertical_s_openings(vertical_s):
     return openings
 
 
+def serpentine_openings(serpentine):
+    """One WallOpening per baffle of a Serpentine (world_generation/obstacles.py), in flight order.
+
+    Same frame (u, v, z) as window_opening. A baffle is a full-height wall whose opening is the gap
+    left at the opposite corridor wall (alternately right and left).
+    """
+    half_u, half_gap = serpentine.thickness / 2, serpentine.gap / 2
+    return [WallOpening(x_front=float(u - half_u), x_back=float(u + half_u),
+                        y_lo=float(v - half_gap), y_hi=float(v + half_gap),
+                        z_lo=0.0, z_hi=serpentine.height)
+            for u, v in zip(serpentine.u_centers(), serpentine.gap_centers_v())]
+
+
 def corridor_boxes(opening, r, L, bounds):
     """The three boxes [BEFORE, THROUGH, AFTER] for drone centre positions.
 

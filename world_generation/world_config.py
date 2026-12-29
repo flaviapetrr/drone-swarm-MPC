@@ -85,6 +85,7 @@ SWARM_WINDOW_HOLE_DY = 0.3     # [m] keep the wider hole inside the generated co
 WINDOW_FRAME = 0.2            # [m] min wall left between the hole and the floor, ceiling and side faces
 SERPENTINE_COUNT = 3          # baffles, alternating left / right
 SERPENTINE_GAP = 1.0          # [m] free gap left by each baffle at the opposite wall
+SWARM_SERPENTINE_GAP = 1.5    # [m] leave room for the 3-drone formation
 SERPENTINE_SPACING = 1.5      # [m] between consecutive baffles along u
 VERTICAL_S_COUNT = 3          # full-width bars, alternating low / high
 VERTICAL_S_LOW_TOP = 2.2      # [m] low bars: z in [0, LOW_TOP]   (pass above, up to the virtual ceiling)
