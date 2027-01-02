@@ -11,7 +11,7 @@ reference (model inversion) needs. Two loops make it usable:
 
 Optional: time_optimal() retimes that same curve with TOPP-RA (time-optimal path
 parameterization, Pham & Pham 2018, library `toppra`): the fastest timing along the curve with
-|v| <= margin * V_MAX and |a| <= margin * A_MAX, so the drone flies fast on straights and brakes
+|v| <= margin * V_MAX and |a| <= TOPP_A_MAX, so the drone flies fast on straights and brakes
 only before bends. The curve is unchanged (collision check still valid); the result is a
 TimeOptimalTrajectory with the same interface as Trajectory (pos, vel, acc, sample, save, ...).
 Its acceleration is piecewise continuous (it jumps where TOPP-RA switches between accelerating,
@@ -35,7 +35,12 @@ A_MAX = 3.0          # [m/s^2] max acceleration (3D norm), team decision
 V_CRUISE = 1.5       # [m/s] speed used for the initial time allocation (< V_MAX: room for the spline)
 SAMPLE_DT = 0.02     # [s] sampling step for the collision and limit checks
 MAX_REFINE = 30      # max refit rounds of the collision loop
-TOPP_MARGIN = 0.85   # TOPP-RA uses this fraction of V_MAX and A_MAX: the rest is room for the MPC
+TOPP_MARGIN = 0.85   # TOPP-RA uses this fraction of V_MAX (and of the tilt acceleration below)
+TILT_MAX_DEG = 15.0  # [deg] soft tilt limit of the FULL MPC (rules/soft_angle.py)
+# [m/s^2] TOPP-RA acceleration limit: tilting by TILT_MAX_DEG gives g * tan(tilt) = 2.63 m/s^2 of
+# horizontal acceleration, less than A_MAX, so the tilt is the real limit; 85% of it leaves the
+# MPC room (seed 2: tilt stays below 15 deg, 1% slower than 0.85 * A_MAX)
+TOPP_A_MAX = TOPP_MARGIN * 9.81 * np.tan(np.radians(TILT_MAX_DEG))   # = 2.23
 TOPP_DS = 0.05       # TOPP-RA grid step along the path parameter (the knot times of the spline)
 TOPP_N_DIR = 200     # directions of the polyhedron that approximates the ball |a| <= a_max
 
@@ -217,11 +222,11 @@ def _sphere_directions(n):
                             np.cos(polar)])
 
 
-def time_optimal(traj, v_max=V_MAX, a_max=A_MAX, margin=TOPP_MARGIN, ds=TOPP_DS,
+def time_optimal(traj, v_max=V_MAX, a_max=TOPP_A_MAX, margin=TOPP_MARGIN, ds=TOPP_DS,
                  n_dir=TOPP_N_DIR, dt=SAMPLE_DT):
     """Retime the curve of traj (a Trajectory) with TOPP-RA. Returns (TimeOptimalTrajectory, info).
 
-    Limits (3D norms, both scaled by margin):
+    Limits (3D norms; margin scales v_max only, a_max is used as given):
     - speed: |path'(s)| * sd <= v, imposed exactly as per-axis bounds proportional to the path
       direction, |path_i'(s) * sd| <= v * |path_i'(s)| / |path'(s)|;
     - acceleration: |a| <= a, approximated from inside by the polyhedron d_j . a <= c * a for
@@ -234,7 +239,7 @@ def time_optimal(traj, v_max=V_MAX, a_max=A_MAX, margin=TOPP_MARGIN, ds=TOPP_DS,
     import toppra.constraint as tc
 
     ta.setup_logging("WARNING")
-    v_lim, a_lim = margin * v_max, margin * a_max
+    v_lim, a_lim = margin * v_max, a_max
 
     path = ta.SplineInterpolator(traj.times, traj.points, bc_type="clamped")
     d1 = traj.spline.derivative(1)
@@ -323,7 +328,9 @@ if __name__ == "__main__":
     parser.add_argument("--time-optimal", action="store_true",
                         help="retime the spline with TOPP-RA (needs the toppra package)")
     parser.add_argument("--margin", type=float, default=TOPP_MARGIN,
-                        help=f"fraction of V_MAX, A_MAX used by TOPP-RA (default {TOPP_MARGIN})")
+                        help=f"fraction of V_MAX used by TOPP-RA (default {TOPP_MARGIN})")
+    parser.add_argument("--a-max", type=float, default=TOPP_A_MAX,
+                        help=f"TOPP-RA acceleration limit [m/s^2] (default {TOPP_A_MAX:.2f})")
     args = parser.parse_args()
 
     random.seed(0)
@@ -334,7 +341,7 @@ if __name__ == "__main__":
           f"(+{info['added_points']}), time scale k = {info['k']:.2f} "
           f"(peaks before scaling: |v| {info['v_peak_before']:.2f}, |a| {info['a_peak_before']:.2f})")
     if args.time_optimal:
-        traj, topp_info = time_optimal(traj, margin=args.margin)
+        traj, topp_info = time_optimal(traj, a_max=args.a_max, margin=args.margin)
         print(f"TOPP-RA: T = {topp_info['T_before']:.1f} s -> {topp_info['T_after']:.1f} s, "
               f"peaks |v| {topp_info['v_peak']:.2f} (limit {topp_info['v_limit']:.2f}), "
               f"|a| {topp_info['a_peak']:.2f} (limit {topp_info['a_limit']:.2f})")
