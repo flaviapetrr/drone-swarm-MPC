@@ -223,7 +223,7 @@ def _sphere_directions(n):
 
 
 def time_optimal(traj, v_max=V_MAX, a_max=TOPP_A_MAX, margin=TOPP_MARGIN, ds=TOPP_DS,
-                 n_dir=TOPP_N_DIR, dt=SAMPLE_DT):
+                 n_dir=TOPP_N_DIR, dt=SAMPLE_DT, slow_zones=None):
     """Retime the curve of traj (a Trajectory) with TOPP-RA. Returns (TimeOptimalTrajectory, info).
 
     Limits (3D norms; margin scales v_max only, a_max is used as given):
@@ -231,6 +231,11 @@ def time_optimal(traj, v_max=V_MAX, a_max=TOPP_A_MAX, margin=TOPP_MARGIN, ds=TOP
       direction, |path_i'(s) * sd| <= v * |path_i'(s)| / |path'(s)|;
     - acceleration: |a| <= a, approximated from inside by the polyhedron d_j . a <= c * a for
       n_dir directions d_j, where c < 1 shrinks it until it lies inside the ball.
+    slow_zones (optional, default None = off): list of (center (3,), radius [m], speed [m/s]);
+    where the path is within radius of center, the speed limit is lowered to that speed (the
+    smallest one if zones overlap). TOPP-RA brakes before a zone and accelerates after it within
+    the same acceleration limit. Meant for obstacles the planner learns about later (e.g. detected
+    ones): the path is unchanged, only its timing.
     The trajectory starts and ends at rest. info has the durations before and after and the
     peaks |v|, |a| of the result, checked on a dense sampling (every dt).
     Raises RuntimeError if TOPP-RA finds no feasible timing.
@@ -243,6 +248,19 @@ def time_optimal(traj, v_max=V_MAX, a_max=TOPP_A_MAX, margin=TOPP_MARGIN, ds=TOP
 
     path = ta.SplineInterpolator(traj.times, traj.points, bc_type="clamped")
     d1 = traj.spline.derivative(1)
+    zones = [(np.asarray(c, dtype=float), float(r), float(v)) for c, r, v in (slow_zones or [])]
+
+    def speed_at(s):
+        """Speed limit [m/s] at path parameter s: v_lim, lowered inside slow zones."""
+        v = v_lim
+        if zones:
+            # the limit holds only at grid points: also test the neighbouring grid points, so
+            # the drone has finished braking when it crosses the zone boundary
+            p = traj.spline(np.clip([s - ds, s, s + ds], 0.0, traj.T))
+            for center, radius, v_zone in zones:
+                if np.linalg.norm(p - center, axis=1).min() < radius:
+                    v = min(v, v_zone)
+        return v
 
     def speed_limits(s):
         tangent = d1(s)
@@ -250,7 +268,7 @@ def time_optimal(traj, v_max=V_MAX, a_max=TOPP_A_MAX, margin=TOPP_MARGIN, ds=TOP
         if norm < 1e-9:   # clamped ends: path'(s) = 0, the speed bound is void there
             lim = np.full(3, 1e3)
         else:             # floor avoids a zero bound (and a division by zero) on a flat axis
-            lim = v_lim * np.maximum(np.abs(tangent), 1e-6 * norm) / norm
+            lim = speed_at(s) * np.maximum(np.abs(tangent), 1e-6 * norm) / norm
         return np.column_stack([-lim, lim])
 
     dirs = _sphere_directions(n_dir)
@@ -276,7 +294,7 @@ def time_optimal(traj, v_max=V_MAX, a_max=TOPP_A_MAX, margin=TOPP_MARGIN, ds=TOP
     _, _, v, a = topp.sample(dt)
     info = {"T_before": traj.T, "T_after": topp.T, "v_limit": v_lim, "a_limit": a_lim,
             "v_peak": float(np.linalg.norm(v, axis=1).max()),
-            "a_peak": float(np.linalg.norm(a, axis=1).max())}
+            "a_peak": float(np.linalg.norm(a, axis=1).max()), "slow_zones": len(zones)}
     return topp, info
 
 
