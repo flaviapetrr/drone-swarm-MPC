@@ -27,7 +27,7 @@ class Node:
 
 # RRT* algorithm
 class RRTStar:
-    def __init__(self, start, goal, world, z, step_size=0.6, max_iter=6000, informed=True):
+    def __init__(self, start, goal, world, z, step_size=0.6, max_iter=6000, informed=False):
         self.start = Node(start[0], start[1])
         self.goal = Node(goal[0], goal[1])
         self.world = world
@@ -248,7 +248,7 @@ def shortcut_path(world, xy, z, margin=0.0):
 
 
 def plan_leg(world, a, b, step_size=0.6, max_iter=6000, retries=2, shortcut_margin=0.0,
-             informed=True):
+             informed=False):
     """RRT* from via point a to via point b, both (3,) arrays.
 
     Plans in the xy plane at z = a[2] (walls are full height, so the altitude does not
@@ -281,7 +281,7 @@ def plan_leg(world, a, b, step_size=0.6, max_iter=6000, retries=2, shortcut_marg
 
 
 def plan_route(world, step_size=0.6, max_iter=6000, retries=2, shortcut_margin=0.0,
-               informed=True, verbose=False):
+               informed=False, verbose=False):
     """Full route start -> w1 -> ... -> goal, one RRT* per leg (see plan_leg).
 
     Returns (route, legs): route is the (N, 3) concatenation of the legs with the shared
