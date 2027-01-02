@@ -33,7 +33,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from gym_pybullet_drones.utils.enums import DroneModel, Physics
 from gym_pybullet_drones.utils.utils import sync
 
-from planning.trajectory import Trajectory
+from planning.trajectory import load_trajectory
 from rules.basic_target import apply as apply_basic_target
 from rules.end_position_velocity_target import apply as apply_position_velocity_target
 from rules.soft_angle import apply as apply_soft_angle
@@ -227,7 +227,7 @@ if __name__ == "__main__":
         args.record = False
 
     traj_path = args.traj or os.path.join("planning", "trajectories", f"seed_{args.seed}.npz")
-    traj = Trajectory.load(traj_path)
+    traj = load_trajectory(traj_path)   # uniform or TOPP-RA file
     print(f"trajectory {traj_path}: T = {traj.T:.1f} s, controller: {args.mpc} MPC, "
           f"lookahead {args.lookahead} s")
 

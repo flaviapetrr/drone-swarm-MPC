@@ -9,7 +9,16 @@ reference (model inversion) needs. Two loops make it usable:
 2. limits: all times are scaled by one factor k so that max |v| <= V_MAX and max |a| <= A_MAX
    (3D norms). Scaling time does not change the curve, so the collision check still holds.
 
-Run: python -m planning.trajectory --seed 0
+Optional: time_optimal() retimes that same curve with TOPP-RA (time-optimal path
+parameterization, Pham & Pham 2018, library `toppra`): the fastest timing along the curve with
+|v| <= margin * V_MAX and |a| <= margin * A_MAX, so the drone flies fast on straights and brakes
+only before bends. The curve is unchanged (collision check still valid); the result is a
+TimeOptimalTrajectory with the same interface as Trajectory (pos, vel, acc, sample, save, ...).
+Its acceleration is piecewise continuous (it jumps where TOPP-RA switches between accelerating,
+cruising and braking), position and velocity stay continuous.
+
+Run: python -m planning.trajectory --seed 0 [--time-optimal] [--save file.npz]
+Load any saved trajectory with load_trajectory(path): it picks the right class from the file.
 """
 
 import argparse
@@ -26,6 +35,9 @@ A_MAX = 3.0          # [m/s^2] max acceleration (3D norm), team decision
 V_CRUISE = 1.5       # [m/s] speed used for the initial time allocation (< V_MAX: room for the spline)
 SAMPLE_DT = 0.02     # [s] sampling step for the collision and limit checks
 MAX_REFINE = 30      # max refit rounds of the collision loop
+TOPP_MARGIN = 0.85   # TOPP-RA uses this fraction of V_MAX and A_MAX: the rest is room for the MPC
+TOPP_DS = 0.05       # TOPP-RA grid step along the path parameter (the knot times of the spline)
+TOPP_N_DIR = 200     # directions of the polyhedron that approximates the ball |a| <= a_max
 
 
 class Trajectory:
@@ -125,6 +137,151 @@ def fit_trajectory(world, route, v_cruise=V_CRUISE, v_max=V_MAX, a_max=A_MAX,
     return traj, info
 
 
+class TimeOptimalTrajectory:
+    """The curve of a Trajectory, retimed by TOPP-RA: p(t) = path(s(t)).
+
+    path(s) is the clamped cubic spline through (path_times, points): the same curve as the
+    Trajectory it came from, with its knot times used as the path parameter s. The timing s(t)
+    comes from the TOPP-RA grid: path velocity sd[i] = ds/dt at ss[i], and constant path
+    acceleration sdd on each grid interval, so s(t) is exact and piecewise quadratic.
+        vel = path'(s) * sd,   acc = path'(s) * sdd + path''(s) * sd^2
+    Same interface as Trajectory (T, pos, vel, acc, sample, sample_positions, save, load);
+    there is no `times` attribute on purpose: the knot times are not the flight times here.
+    """
+
+    def __init__(self, path_times, points, ss, sd):
+        self.path_times = np.asarray(path_times, dtype=float)
+        self.points = np.asarray(points, dtype=float)
+        self.ss = np.asarray(ss, dtype=float)
+        self.sd = np.asarray(sd, dtype=float)
+        self.path = CubicSpline(self.path_times, self.points, axis=0, bc_type="clamped")
+        self._d1 = self.path.derivative(1)
+        self._d2 = self.path.derivative(2)
+        ds = np.diff(self.ss)
+        # constant path acceleration per interval: sd[i+1]^2 = sd[i]^2 + 2 * sdd[i] * ds[i]
+        self.sdd = (self.sd[1:] ** 2 - self.sd[:-1] ** 2) / (2 * ds)
+        # interval duration with constant sdd: ds / mean path velocity
+        dt = 2 * ds / np.maximum(self.sd[:-1] + self.sd[1:], 1e-12)
+        self.t_grid = np.concatenate([[0.0], np.cumsum(dt)])
+        self.T = float(self.t_grid[-1])
+
+    def save(self, path):
+        """Save the path knots and the TOPP-RA grid to an .npz file: enough to rebuild it exactly."""
+        np.savez(path, path_times=self.path_times, points=self.points, ss=self.ss, sd=self.sd)
+
+    @classmethod
+    def load(cls, path):
+        """TimeOptimalTrajectory rebuilt from a file written by save()."""
+        data = np.load(path)
+        return cls(data["path_times"], data["points"], data["ss"], data["sd"])
+
+    def _timing(self, t):
+        """s, ds/dt and d2s/dt2 at time(s) t (clipped to [0, T])."""
+        t = np.clip(np.asarray(t, dtype=float), 0.0, self.T)
+        i = np.clip(np.searchsorted(self.t_grid, t, side="right") - 1, 0, len(self.sdd) - 1)
+        tau = t - self.t_grid[i]
+        s = np.minimum(self.ss[i] + self.sd[i] * tau + 0.5 * self.sdd[i] * tau ** 2, self.ss[-1])
+        sd = self.sd[i] + self.sdd[i] * tau
+        return s, sd, self.sdd[i]
+
+    def pos(self, t):
+        s, _, _ = self._timing(t)
+        return self.path(s)
+
+    def vel(self, t):
+        s, sd, _ = self._timing(t)
+        return self._d1(s) * np.expand_dims(sd, -1)
+
+    def acc(self, t):
+        s, sd, sdd = self._timing(t)
+        return self._d1(s) * np.expand_dims(sdd, -1) + self._d2(s) * np.expand_dims(sd ** 2, -1)
+
+    def sample(self, dt=SAMPLE_DT):
+        """Times (n,) and positions, velocities, accelerations (n, 3) every dt."""
+        t = np.append(np.arange(0.0, self.T, dt), self.T)
+        return t, self.pos(t), self.vel(t), self.acc(t)
+
+    def sample_positions(self, dt):
+        """Times (n,) and positions (n, 3) every dt, last sample at T."""
+        t = np.append(np.arange(0.0, self.T, dt), self.T)
+        return t, self.pos(t)
+
+
+def _sphere_directions(n):
+    """n unit vectors spread evenly on the sphere (Fibonacci lattice), shape (n, 3)."""
+    k = np.arange(n) + 0.5
+    polar = np.arccos(1.0 - 2.0 * k / n)
+    azimuth = np.pi * (1.0 + 5.0 ** 0.5) * k
+    return np.column_stack([np.cos(azimuth) * np.sin(polar),
+                            np.sin(azimuth) * np.sin(polar),
+                            np.cos(polar)])
+
+
+def time_optimal(traj, v_max=V_MAX, a_max=A_MAX, margin=TOPP_MARGIN, ds=TOPP_DS,
+                 n_dir=TOPP_N_DIR, dt=SAMPLE_DT):
+    """Retime the curve of traj (a Trajectory) with TOPP-RA. Returns (TimeOptimalTrajectory, info).
+
+    Limits (3D norms, both scaled by margin):
+    - speed: |path'(s)| * sd <= v, imposed exactly as per-axis bounds proportional to the path
+      direction, |path_i'(s) * sd| <= v * |path_i'(s)| / |path'(s)|;
+    - acceleration: |a| <= a, approximated from inside by the polyhedron d_j . a <= c * a for
+      n_dir directions d_j, where c < 1 shrinks it until it lies inside the ball.
+    The trajectory starts and ends at rest. info has the durations before and after and the
+    peaks |v|, |a| of the result, checked on a dense sampling (every dt).
+    Raises RuntimeError if TOPP-RA finds no feasible timing.
+    """
+    import toppra as ta
+    import toppra.constraint as tc
+
+    ta.setup_logging("WARNING")
+    v_lim, a_lim = margin * v_max, margin * a_max
+
+    path = ta.SplineInterpolator(traj.times, traj.points, bc_type="clamped")
+    d1 = traj.spline.derivative(1)
+
+    def speed_limits(s):
+        tangent = d1(s)
+        norm = np.linalg.norm(tangent)
+        if norm < 1e-9:   # clamped ends: path'(s) = 0, the speed bound is void there
+            lim = np.full(3, 1e3)
+        else:             # floor avoids a zero bound (and a division by zero) on a flat axis
+            lim = v_lim * np.maximum(np.abs(tangent), 1e-6 * norm) / norm
+        return np.column_stack([-lim, lim])
+
+    dirs = _sphere_directions(n_dir)
+    # c = smallest support of the polyhedron over all unit vectors u, max_j d_j . u, estimated
+    # on many random u; scaling by c puts the polyhedron inside the ball
+    u = np.random.default_rng(0).normal(size=(100_000, 3))
+    u /= np.linalg.norm(u, axis=1, keepdims=True)
+    c = float((u @ dirs.T).max(axis=1).min())
+    bounds = np.full(n_dir, c * a_lim)
+
+    constraints = [
+        tc.JointVelocityConstraintVarying(speed_limits),
+        tc.SecondOrderConstraint(lambda q, qd, qdd: qdd, lambda q: dirs, lambda q: bounds, dof=3),
+    ]
+    n_grid = int(np.ceil(traj.T / ds))
+    grid = np.linspace(0.0, traj.T, n_grid + 1)
+    solver = ta.algorithm.TOPPRA(constraints, path, gridpoints=grid, solver_wrapper="seidel")
+    _, sd, _ = solver.compute_parameterization(0.0, 0.0)
+    if sd is None or np.isnan(sd).any():
+        raise RuntimeError("TOPP-RA found no feasible timing for this path")
+
+    topp = TimeOptimalTrajectory(traj.times, traj.points, grid, np.maximum(sd, 0.0))
+    _, _, v, a = topp.sample(dt)
+    info = {"T_before": traj.T, "T_after": topp.T, "v_limit": v_lim, "a_limit": a_lim,
+            "v_peak": float(np.linalg.norm(v, axis=1).max()),
+            "a_peak": float(np.linalg.norm(a, axis=1).max())}
+    return topp, info
+
+
+def load_trajectory(path):
+    """Load a trajectory saved by Trajectory.save or TimeOptimalTrajectory.save."""
+    with np.load(path) as data:
+        time_optimal_file = "ss" in data.files
+    return TimeOptimalTrajectory.load(path) if time_optimal_file else Trajectory.load(path)
+
+
 def plot_trajectory(world, route, traj, v_max=V_MAX, a_max=A_MAX):
     """Top view (route polyline and spline) and |v|, |a| profiles with their limits."""
     from world_generation.plot_world import plot_topdown
@@ -163,6 +320,10 @@ if __name__ == "__main__":
     parser.add_argument("--informed", action="store_true", help="use informed RRT* sampling")
     parser.add_argument("--out", default=None, help="save the plot here instead of showing it")
     parser.add_argument("--save", default=None, help="save the trajectory (.npz) here")
+    parser.add_argument("--time-optimal", action="store_true",
+                        help="retime the spline with TOPP-RA (needs the toppra package)")
+    parser.add_argument("--margin", type=float, default=TOPP_MARGIN,
+                        help=f"fraction of V_MAX, A_MAX used by TOPP-RA (default {TOPP_MARGIN})")
     args = parser.parse_args()
 
     random.seed(0)
@@ -172,6 +333,11 @@ if __name__ == "__main__":
     print(f"trajectory: T = {traj.T:.1f} s, {len(traj.points)} knots "
           f"(+{info['added_points']}), time scale k = {info['k']:.2f} "
           f"(peaks before scaling: |v| {info['v_peak_before']:.2f}, |a| {info['a_peak_before']:.2f})")
+    if args.time_optimal:
+        traj, topp_info = time_optimal(traj, margin=args.margin)
+        print(f"TOPP-RA: T = {topp_info['T_before']:.1f} s -> {topp_info['T_after']:.1f} s, "
+              f"peaks |v| {topp_info['v_peak']:.2f} (limit {topp_info['v_limit']:.2f}), "
+              f"|a| {topp_info['a_peak']:.2f} (limit {topp_info['a_limit']:.2f})")
     if args.save:
         traj.save(args.save)
         print(f"trajectory saved to {args.save}")
